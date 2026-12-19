@@ -9,7 +9,7 @@
 ## Key Features
 
 - **Blazing Fast Throughput**: Processes gigabytes of code per second using a 64-byte SIMD bitmask engine with target-specific dispatch (AVX-512 / AVX2 / SSE2 on `x86_64`, 64-byte NEON on `aarch64`, and portable SIMD fallback elsewhere).
-- **Zero Dependencies**: No runtime or dev crates — instantaneous builds, minimal binary size (~700 KiB release), and instantaneous CLI startup.
+- **Zero Dependencies**: No runtime or dev crates — instantaneous builds, compact binary size (~2.2 MiB unstripped release, ~2.1 MiB stripped), and instantaneous CLI startup.
 - **Zero Allocations in Hot Loop**: Input and output arenas are allocated once at startup; streaming chunks are processed with zero per-line allocations.
 - **Uninitialized Startup Arena**: Uses `Vec::with_capacity` + `spare_capacity_mut()` with nightly `read_buf` to read directly into uninitialized memory without zero-filling.
 - **Configurable Delimiters**: Full support for single-byte delimiters (`#`, `;`, `%`), multi-byte line-comment delimiters (`//`, `--`, `###`, `REM`), and multi-line block comments (`-b`/`--block <OPEN> <CLOSE>`, with optional `--nested` tracking), either standalone or combined in a single pass.
@@ -112,38 +112,53 @@ noco -b '<!--' '-->' < index.html > clean.html
 
 ## Performance & Benchmarks
 
-Benchmarked on AMD Ryzen 9 7950X on `tmpfs` (RAM) using `hyperfine` (15 runs, 5 warmups):
+Benchmarked on AMD Ryzen 9 7950X on `tmpfs` (RAM), pinned to a single core. The machine is shared, so the revisions alternate in repeated sessions and results are reported as medians: end-to-end runs used `hyperfine` with 10 warmups and 240 measured runs per command (6 sessions × 40 runs); microbenchmarks used the nightly `cargo bench` harness with 12–20 interleaved runs per revision. Parentheses show the p10–p90 range.
 
 ### End-to-End Streaming (`hyperfine`, 100 MiB Real-World Corpora)
 
-| Scenario / Corpus (100 MiB) | Command | Mean Wall Time | Streaming Throughput |
+| Scenario / Corpus (100 MiB) | Command | Median Wall Time (p10–p90) | Streaming Throughput |
 |:---|:---|:---:|:---:|
-| **Typical `#` Code** | `noco -c '#' < typical_hash.txt > /dev/null` | **17.3 ms** | **6.04 GB/s** |
-| **Typical `//` Code** | `noco -c '//' < typical_slash.txt > /dev/null` | **17.5 ms** | **5.99 GB/s** |
-| **Dense Comments `//`** | `noco -c '//' < dense_slash.txt > /dev/null` | **15.0 ms** | **7.01 GB/s** |
-| **Zero Comments (Remove)** | `noco -c '#' < no_comments.txt > /dev/null` | **11.4 ms** | **9.17 GB/s** |
-| **Zero Comments Fast-Path (Keep)** | `noco -k -c '#' < no_comments.txt > /dev/null` | **9.2 ms** | **11.3 GB/s** |
+| **Typical `#` Code** | `noco -c '#' < typical_hash.txt > /dev/null` | **16.78 ms** (16.54–17.06) | **6.25 GB/s** |
+| **Typical `//` Code** | `noco -c '//' < typical_slash.txt > /dev/null` | **15.63 ms** (15.54–15.77) | **6.71 GB/s** |
+| **Dense Comments `//`** | `noco -c '//' < dense_slash.txt > /dev/null` | **13.72 ms** (13.70–13.76) | **7.64 GB/s** |
+| **Zero Comments (Remove)** | `noco -c '#' < no_comments.txt > /dev/null` | **10.55 ms** (10.53–11.00) | **9.94 GB/s** |
+| **Zero Comments Fast-Path (Keep)** | `noco -k -c '#' < no_comments.txt > /dev/null` | **9.11 ms** (9.08–10.51) | **11.51 GB/s** |
 
 ### In-Memory Engine Microbenchmarks (`cargo bench`)
 
-| Microbenchmark (1 MiB engine / 64 KiB SIMD) | Throughput | Notes |
+| Microbenchmark (1 MiB engine / 64 KiB SIMD) | Median Throughput | Notes |
 |:---|:---:|:---|
-| `bench_stripper_typical_code_1byte_remove` (`#`) | **12.93 GB/s** | Single-byte delimiter stripping |
-| `bench_stripper_typical_code_remove` (`//`) | **12.19 GB/s** | 2-byte SIMD bitmask stripping |
-| `bench_stripper_typical_code_squeeze` (`//`) | **11.57 GB/s** | O(1) skip of single `\n` blank lines |
-| `bench_stripper_dense_comments_remove` (`//`) | **15.57 GB/s** | Block-local comment continuation |
-| `bench_stripper_squeeze_empty` (`#`) | **14.83 GB/s** | Branchless `drop_mask` + `vpcompressb` compaction |
-| `bench_stripper_no_comments_remove` (`#`) | **27.14 GB/s** | SWAR O(1) clean-block skip + bulk copy |
-| `bench_stripper_no_comments_keep` (`#`) | **45.23 GB/s** | Single-pass check + bulk block copy |
-| `bench_block_large_comments_keep` (`/* */`) | **61.35 GB/s** | Pure AVX2 SIMD `close.find_in_block` (zero newline work) |
-| `bench_block_large_comments_remove` (`/* */`) | **61.68 GB/s** | Pure AVX2 SIMD `close.find_in_block` (zero newline work) |
-| `bench_block_nested_comments_remove` (`--nested`) | **74.54 GB/s** | SIMD pivot-byte nested depth scanner |
-| `bench_block_typical_c_rust_combined` (`//` + `/* */`) | **7.28 GB/s** | Single-pass combined line + block stripping |
-| `bench_memchr_simd_1byte` | **170.2 GB/s** | 4× unrolled SIMD forward scan |
-| `bench_memrchr_simd_1byte` | **157.2 GB/s** | 4× unrolled SIMD reverse scan |
-| `bench_memchr2_simd_search` | **118.7 GB/s** | 4× unrolled dual-needle SIMD scan |
-| `bench_memmem_simd_2byte` | **108.3 GB/s** | 4× unrolled 2-byte SIMD sequence scan |
-| `bench_memmem_simd_multi` | **78.3 GB/s** | First/last-byte SIMD substring prefilter |
+| `bench_stripper_typical_code_1byte_remove` (`#`) | **11.57 GB/s** | Single-byte delimiter stripping |
+| `bench_stripper_typical_code_remove` (`//`) | **11.78 GB/s** | 2-byte SIMD bitmask stripping |
+| `bench_stripper_typical_code_squeeze` (`//`) | **12.09 GB/s** | O(1) skip of single `\n` blank lines |
+| `bench_stripper_dense_comments_remove` (`//`) | **14.24 GB/s** | Block-local comment continuation |
+| `bench_stripper_squeeze_empty` (`#`) | **14.39 GB/s** | Branchless `drop_mask` + `vpcompressb` compaction |
+| `bench_stripper_no_comments_remove` (`#`) | **26.61 GB/s** | SWAR O(1) clean-block skip + bulk copy |
+| `bench_stripper_no_comments_keep` (`#`) | **44.86 GB/s** | Single-pass check + bulk block copy |
+| `bench_block_large_comments_keep` (`/* */`) | **61.65 GB/s** | Pure AVX2 SIMD `close.find_in_block` (zero newline work) |
+| `bench_block_large_comments_remove` (`/* */`) | **61.23 GB/s** | Pure AVX2 SIMD `close.find_in_block` (zero newline work) |
+| `bench_block_nested_comments_remove` (`--nested`) | **73.74 GB/s** | SIMD pivot-byte nested depth scanner |
+| `bench_block_typical_c_rust_combined` (`//` + `/* */`) | **7.52 GB/s** | Single-pass combined line + block stripping |
+| `bench_memchr_simd_1byte` | **167.18 GB/s** | 4× unrolled SIMD forward scan |
+| `bench_memrchr_simd_1byte` | **171.11 GB/s** | 4× unrolled SIMD reverse scan |
+| `bench_memchr2_simd_search` | **136.82 GB/s** | 4× unrolled dual-needle SIMD scan |
+| `bench_memmem_simd_2byte` | **104.03 GB/s** | 4× unrolled 2-byte SIMD sequence scan |
+| `bench_memmem_simd_multi` | **79.25 GB/s** | First/last-byte SIMD substring prefilter |
+
+### Additional Workload Benchmarks (`cargo bench`)
+
+| Microbenchmark | Median Throughput | What it exercises |
+|:---|:---:|:---|
+| `bench_stripper_clean_keep_line_2byte` (`//`) | **36.67 GB/s** | Clean-Keep fast path, 2-byte line delimiter |
+| `bench_stripper_clean_keep_line_multibyte` (`<!--`) | **36.67 GB/s** | Clean-Keep fast path, multi-byte line delimiter |
+| `bench_stripper_clean_keep_block` (`/* */`) | **36.60 GB/s** | Clean-Keep fast path, block comments |
+| `bench_stream_typical_code_32k` / `64k` / `128k` / `256k` | **10.13 / 10.28 / 10.19 / 10.17 GB/s** | Streaming chunk loop, typical code |
+| `bench_stream_dense_comments_32k` / `64k` / `128k` / `256k` | **11.85 / 11.89 / 11.99 / 11.95 GB/s** | Streaming chunk loop, dense comments |
+| `bench_stream_small_typical_code_1k_chunks` | **8.79 GB/s** | Small 1 KiB chunks (latency) |
+| `bench_stream_short_lines_remove` | **20.20 GB/s** | Short-line streaming |
+| `bench_block_heavy_inline_comments_remove` | **1.97 GB/s** | Heavy inline block comments |
+| `bench_block_crlf_combined_remove` | **6.36 GB/s** | Combined line/block comments with CRLF |
+| `bench_stripper_crlf_typical_remove` | **8.43 GB/s** | Typical line comments with CRLF |
 
 ---
 

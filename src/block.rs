@@ -10,14 +10,14 @@
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 use crate::engine::{Avx2Block, Avx512Vbmi2};
 use crate::engine::{
-    BaselineBlock, DelimiterSearcher, EmptyLineMode, Keep, MatchStatus, Mode, Remove, ScanState,
-    SimdBlock, Squeeze, finish_comment_in_block, finish_comment_in_tail, flush_range,
-    handle_general_newline, handle_tail_eof, handle_tail_newline, match_two_byte_prefix,
-    process_keep_clean_chunk, scan_comment_next_blocks, trim_trailing_ascii_whitespace,
-    try_skip_clean_block, update_open_line_non_ws,
+    BaselineBlock, CleanKeepFilter, DelimiterSearcher, EmptyLineMode, Keep, MatchStatus, Mode,
+    Remove, ScanState, SimdBlock, Squeeze, finish_comment_in_block, finish_comment_in_tail,
+    flush_range, handle_general_newline, handle_tail_eof, handle_tail_newline,
+    match_searcher_prepared, match_shared_first_byte_pair, match_two_byte_prefix,
+    match_two_second_bytes, scan_comment_next_blocks, trim_trailing_ascii_whitespace,
+    try_process_clean_keep_chunk, try_skip_clean_block, update_open_line_non_ws, verify_searcher,
 };
-use crate::simd::memchr_simd;
-use core::hint::{likely, unlikely};
+use core::hint::unlikely;
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 use std::simd::prelude::u8x64;
 
@@ -104,6 +104,14 @@ impl<'a> BlockStripper<'a> {
     }
 
     #[must_use]
+    pub(crate) const fn line_delimiter_first_byte(&self) -> Option<u8> {
+        match self.line_delim {
+            Some(searcher) => Some(searcher.first_byte()),
+            None => None,
+        }
+    }
+
+    #[must_use]
     pub(crate) fn ends_with_open_prefix(&self, buf: &[u8]) -> bool {
         let open_len = self.open.delimiter_len();
         if open_len <= 1 || buf.is_empty() {
@@ -154,20 +162,26 @@ impl<'a> BlockStripper<'a> {
         // SAFETY: `out` has capacity for at least `out.len() + pending_line.len() + chunk.len() + 64`.
         let mut out_ptr = unsafe { out_base.add(out.len()) };
 
-        // Fast path for Keep mode when outside any block comment and no delimiters or CR appear.
+        // Fused single-pass fast path for Keep mode when outside any block comment and no
+        // block opener, line delimiter, or CR appears in the chunk. On the first event the
+        // scanner bails without writing so the general path handles the chunk unchanged.
         if empty_mode == EmptyLineMode::Keep
             && self.block_depth == 0
             && !self.line_had_block
             && self.pending_line.is_empty()
-            && self.is_clean_keep_chunk(chunk)
         {
-            // SAFETY: `out_ptr` has reserved capacity for `chunk.len() + 64` bytes.
-            let consumed = unsafe { process_keep_clean_chunk(chunk, is_eof, &mut out_ptr) };
-            // SAFETY: All bytes up to `out_ptr` are initialized.
-            unsafe {
-                out.set_len(out_ptr.offset_from_unsigned(out_base));
+            let filter = CleanKeepFilter::block(self.line_delim, self.open);
+            // SAFETY: `out_ptr` has reserved capacity for `pending_line.len() + chunk.len() + 64`
+            // bytes and `pending_line` is empty.
+            if let Some(consumed) =
+                unsafe { try_process_clean_keep_chunk(filter, chunk, is_eof, &mut out_ptr) }
+            {
+                // SAFETY: All bytes up to `out_ptr` are initialized.
+                unsafe {
+                    out.set_len(out_ptr.offset_from_unsigned(out_base));
+                }
+                return consumed;
             }
-            return consumed;
         }
 
         // SAFETY: `out_ptr` has reserved capacity for `pending_line.len() + chunk.len() + 64` bytes.
@@ -188,14 +202,6 @@ impl<'a> BlockStripper<'a> {
         }
 
         consumed
-    }
-
-    #[inline(always)]
-    #[allow(clippy::inline_always)]
-    fn is_clean_keep_chunk(&self, chunk: &[u8]) -> bool {
-        self.open.find_in(chunk).is_none()
-            && self.line_delim.is_none_or(|d| d.find_in(chunk).is_none())
-            && memchr_simd(b'\r', chunk).is_none()
     }
 
     /// # Safety
@@ -284,62 +290,6 @@ unsafe fn dispatch_empty_mode<B: BlockEventMatcher>(
 // Delimiter verification & event matching
 // ---------------------------------------------------------------------------
 
-#[inline(always)]
-#[allow(clippy::inline_always)]
-fn verify_searcher(
-    searcher: DelimiterSearcher<'_>,
-    chunk: &[u8],
-    pos: usize,
-    is_eof: bool,
-) -> MatchStatus {
-    match searcher {
-        DelimiterSearcher::Single(b) => {
-            // SAFETY: `pos < chunk.len()` guaranteed by caller.
-            if unsafe { *chunk.get_unchecked(pos) } == b {
-                MatchStatus::Match
-            } else {
-                MatchStatus::NoMatch
-            }
-        }
-        DelimiterSearcher::Two(b0, b1) => {
-            // SAFETY: `pos < chunk.len()` guaranteed by caller.
-            if unsafe { *chunk.get_unchecked(pos) } != b0 {
-                return MatchStatus::NoMatch;
-            }
-            if likely(pos + 1 < chunk.len()) {
-                // SAFETY: `pos + 1 < chunk.len()`.
-                if unsafe { *chunk.get_unchecked(pos + 1) } == b1 {
-                    MatchStatus::Match
-                } else {
-                    MatchStatus::NoMatch
-                }
-            } else if is_eof {
-                MatchStatus::NoMatch
-            } else {
-                MatchStatus::Incomplete
-            }
-        }
-        DelimiterSearcher::Multi(needle) => {
-            let rem = chunk.len() - pos;
-            if likely(rem >= needle.len()) {
-                // SAFETY: `pos + needle.len() <= chunk.len()`.
-                if unsafe { chunk.get_unchecked(pos..pos + needle.len()) } == needle {
-                    MatchStatus::Match
-                } else {
-                    MatchStatus::NoMatch
-                }
-            } else if !is_eof
-                // SAFETY: `rem == chunk.len() - pos < needle.len()`.
-                && unsafe { chunk.get_unchecked(pos..) == needle.get_unchecked(..rem) }
-            {
-                MatchStatus::Incomplete
-            } else {
-                MatchStatus::NoMatch
-            }
-        }
-    }
-}
-
 #[derive(Clone, Copy)]
 struct PreparedSearcher<V: SimdBlock> {
     v0: V,
@@ -373,55 +323,8 @@ unsafe fn match_searcher_block<V: SimdBlock>(
     chunk: &[u8],
     block_start: usize,
 ) -> u64 {
-    match searcher {
-        DelimiterSearcher::Single(_) => v.eq_mask_sparse(prep.v0),
-        DelimiterSearcher::Two(b0, b1) => {
-            // SAFETY: caller guarantees `block_start + V::LANES <= chunk.len()`.
-            unsafe { match_two_byte_prefix(b0, b1, (prep.v0, prep.v1), v, chunk, block_start) }
-        }
-        DelimiterSearcher::Multi(needle) => {
-            // SAFETY: caller guarantees `block_start + V::LANES <= chunk.len()`.
-            unsafe {
-                match_two_byte_prefix(
-                    needle[0],
-                    needle[1],
-                    (prep.v0, prep.v1),
-                    v,
-                    chunk,
-                    block_start,
-                )
-            }
-        }
-    }
-}
-
-/// Refines an already-computed first-byte mask `b0_mask` against `searcher`'s second byte.
-///
-/// # Safety
-/// `block_start + V::LANES <= chunk.len()`.
-#[inline(always)]
-#[allow(clippy::inline_always)]
-unsafe fn match_second_byte<V: SimdBlock>(
-    searcher: DelimiterSearcher<'_>,
-    b0_mask: u64,
-    v1: V,
-    v: V,
-    chunk: &[u8],
-    block_start: usize,
-) -> u64 {
-    let Some(b1) = searcher.second_byte() else {
-        return b0_mask;
-    };
-    let b1_mask = if searcher.first_byte() == b1 {
-        b0_mask
-    } else {
-        v.eq_mask_sparse(v1)
-    };
-    let next_pos = block_start + V::LANES;
-    // SAFETY: `next_pos < chunk.len()` is checked before dereferencing.
-    let next_is_b1 = next_pos < chunk.len() && unsafe { *chunk.get_unchecked(next_pos) } == b1;
-    let b1_shifted = (b1_mask >> 1) | (u64::from(next_is_b1) << (V::LANES - 1));
-    b0_mask & b1_shifted
+    // SAFETY: caller guarantees `block_start + V::LANES <= chunk.len()`.
+    unsafe { match_searcher_prepared(searcher, (prep.v0, prep.v1), v, chunk, block_start) }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -650,28 +553,18 @@ impl BlockEventMatcher for LineTwoBlockTwo {
             if b0_mask == 0 {
                 return (0, 0);
             }
-            let next_pos = block_start + V::LANES;
-            let next_byte = if next_pos < chunk.len() {
-                // SAFETY: `next_pos < chunk.len()`.
-                Some(unsafe { *chunk.get_unchecked(next_pos) })
-            } else {
-                None
+            // SAFETY: caller guarantees `block_start + V::LANES <= chunk.len()`.
+            return unsafe {
+                match_two_second_bytes(
+                    self.line.0,
+                    (self.line.1, self.open.1),
+                    (vl1, vo1),
+                    b0_mask,
+                    v,
+                    chunk,
+                    block_start,
+                )
             };
-            let l1_mask = if self.line.1 == self.line.0 {
-                b0_mask
-            } else {
-                v.eq_mask_sparse(vl1)
-            };
-            let o1_mask = if self.open.1 == self.open.0 {
-                b0_mask
-            } else {
-                v.eq_mask_sparse(vo1)
-            };
-            let l1_shifted =
-                (l1_mask >> 1) | (u64::from(next_byte == Some(self.line.1)) << (V::LANES - 1));
-            let o1_shifted =
-                (o1_mask >> 1) | (u64::from(next_byte == Some(self.open.1)) << (V::LANES - 1));
-            return (b0_mask & l1_shifted, b0_mask & o1_shifted);
         }
         // SAFETY: caller guarantees `block_start + V::LANES <= chunk.len()`.
         unsafe {
@@ -864,12 +757,17 @@ impl BlockEventMatcher for LineAndBlockMatcher<'_> {
                 return (0, 0);
             }
             // SAFETY: caller guarantees `block_start + V::LANES <= chunk.len()`.
-            let m_line =
-                unsafe { match_second_byte(self.line, b0_mask, p_line.v1, v, chunk, block_start) };
-            // SAFETY: caller guarantees `block_start + V::LANES <= chunk.len()`.
-            let m_open =
-                unsafe { match_second_byte(self.open, b0_mask, p_open.v1, v, chunk, block_start) };
-            return (m_line, m_open);
+            return unsafe {
+                match_shared_first_byte_pair(
+                    self.line.first_byte(),
+                    (self.line.second_byte(), self.open.second_byte()),
+                    (p_line.v1, p_open.v1),
+                    b0_mask,
+                    v,
+                    chunk,
+                    block_start,
+                )
+            };
         }
         // SAFETY: caller guarantees `block_start + V::LANES <= chunk.len()`.
         unsafe {
@@ -924,7 +822,9 @@ unsafe fn dispatch_block_process<M: Mode, B: BlockEventMatcher>(
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
         if std::arch::is_x86_feature_detected!("avx512bw") {
-            if std::arch::is_x86_feature_detected!("avx512vbmi2") {
+            // Keep mode never compacts, so the VBMI2 backend generates code identical to
+            // the AVX-512BW backend; only pay for the extra instantiation in non-Keep modes.
+            if !M::IS_KEEP && std::arch::is_x86_feature_detected!("avx512vbmi2") {
                 // SAFETY: AVX-512BW + AVX-512VBMI2 verified; caller guarantees out_ptr capacity.
                 return unsafe {
                     process_block_avx512_vbmi2::<M, B>(
@@ -2167,7 +2067,7 @@ unsafe fn advance_line_comment_in_general<V: SimdBlock, M: Mode, B: BlockEventMa
     let Some((found_v, found_nl_mask, nl_bit)) = found else {
         // SAFETY: `comment_start.max(scan_block) <= len`.
         let Some(next_line) = (unsafe {
-            finish_comment_in_tail::<M>(
+            finish_comment_in_tail::<V, M>(
                 chunk,
                 comment_start.max(scan_block),
                 event_pos,
@@ -2262,7 +2162,7 @@ unsafe fn process_block_tail<V: SimdBlock, M: Mode, B: BlockEventMatcher>(
             BlockEvent::LineComment(delim_len) => {
                 // SAFETY: `pos + delim_len <= len` and output capacity guaranteed.
                 let Some(next_line) = (unsafe {
-                    finish_comment_in_tail::<M>(chunk, pos + delim_len, pos, is_eof, &mut state)
+                    finish_comment_in_tail::<V, M>(chunk, pos + delim_len, pos, is_eof, &mut state)
                 }) else {
                     return BlockGeneralStep::Return(if is_eof { len } else { state.line_start });
                 };
@@ -2721,25 +2621,130 @@ mod tests {
         chunk_size: usize,
     ) -> Vec<u8> {
         let mut stripper = CommentStripper::with_block(line_delim, block, mode);
-        let mut out = Vec::new();
-        let mut buf = Vec::new();
-        let mut pos = 0;
+        crate::engine::run_chunked_chunks(input, chunk_size, |chunk, is_eof, out| {
+            stripper.process_chunk(chunk, is_eof, out)
+        })
+    }
 
-        while pos < input.len() {
-            let end = (pos + chunk_size).min(input.len());
-            buf.extend_from_slice(&input[pos..end]);
-            pos = end;
-            let is_eof = pos == input.len();
-            let consumed = stripper.process_chunk(&buf, is_eof, &mut out);
-            buf.drain(..consumed);
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn test_fused_clean_keep_block_mode_boundaries() {
+        let configs: &[(Option<&[u8]>, BlockDelimiter<'_>)] = &[
+            (
+                None,
+                BlockDelimiter {
+                    open: b"/*",
+                    close: b"*/",
+                    nested: false,
+                },
+            ),
+            (
+                Some(b"//"),
+                BlockDelimiter {
+                    open: b"/*",
+                    close: b"*/",
+                    nested: false,
+                },
+            ),
+            (
+                Some(b"--"),
+                BlockDelimiter {
+                    open: b"<!--",
+                    close: b"-->",
+                    nested: false,
+                },
+            ),
+            (
+                Some(b"#"),
+                BlockDelimiter {
+                    open: b"<!--",
+                    close: b"-->",
+                    nested: false,
+                },
+            ),
+        ];
+
+        for &(ld, blk) in configs {
+            // Clean multi-block input containing no opener, line delimiter, or CR.
+            let mut clean = Vec::new();
+            for _ in 0..9 {
+                clean.extend_from_slice(b"let value = compute(alpha, beta) + 1;\n");
+            }
+            clean.extend_from_slice(b"tail without newline");
+            let expected_clean = reference_strip_block(&clean, ld, blk, EmptyLineMode::Keep);
+
+            for cs in [7, 17, 63, 64, 65, clean.len()] {
+                assert_eq!(
+                    run_chunked(&clean, ld, blk, EmptyLineMode::Keep, cs),
+                    expected_clean,
+                    "clean open={:?} ld={ld:?} cs={cs}",
+                    blk.open
+                );
+            }
+
+            // Non-EOF clean chunk consumes through its last newline.
+            let mut stripper = CommentStripper::with_block(ld, blk, EmptyLineMode::Keep);
+            let mut out = Vec::new();
+            let last_nl = clean.iter().rposition(|&b| b == b'\n').unwrap();
+            assert_eq!(stripper.process_chunk(&clean, false, &mut out), last_nl + 1);
+            assert_eq!(out, &clean[..=last_nl]);
+
+            // Clean no-newline chunk returns 0 when !is_eof and appends newline at EOF.
+            let no_nl = vec![b'a'; 130];
+            let mut stripper = CommentStripper::with_block(ld, blk, EmptyLineMode::Keep);
+            let mut out = Vec::new();
+            assert_eq!(stripper.process_chunk(&no_nl, false, &mut out), 0);
+            assert_eq!(out.len(), 0);
+            assert_eq!(stripper.process_chunk(&no_nl, true, &mut out), no_nl.len());
+            assert_eq!(out.len(), no_nl.len() + 1);
+            assert_eq!(out.last(), Some(&b'\n'));
+
+            // Opener starting at lane 63 spans a 64-byte SIMD block boundary and is split
+            // across chunk boundaries (including partial-prefix chunk ends).
+            let mut open_hit = vec![b'k'; 63];
+            open_hit.extend_from_slice(blk.open);
+            open_hit.extend_from_slice(b" secret ");
+            open_hit.extend_from_slice(blk.close);
+            open_hit.extend_from_slice(b" after\nkeep\n");
+            let expected_open = reference_strip_block(&open_hit, ld, blk, EmptyLineMode::Keep);
+            for cs in [17, 63, 64, 65, open_hit.len()] {
+                assert_eq!(
+                    run_chunked(&open_hit, ld, blk, EmptyLineMode::Keep, cs),
+                    expected_open,
+                    "open hit open={:?} ld={ld:?} cs={cs}",
+                    blk.open
+                );
+            }
+
+            // Line delimiter starting at lane 63 spans a block boundary.
+            if let Some(line_delim) = ld {
+                let mut line_hit = vec![b'k'; 63];
+                line_hit.extend_from_slice(line_delim);
+                line_hit.extend_from_slice(b" line comment text\nkeep = 2;\n");
+                let expected_line = reference_strip_block(&line_hit, ld, blk, EmptyLineMode::Keep);
+                for cs in [17, 63, 64, 65, line_hit.len()] {
+                    assert_eq!(
+                        run_chunked(&line_hit, ld, blk, EmptyLineMode::Keep, cs),
+                        expected_line,
+                        "line hit open={:?} ld={ld:?} cs={cs}",
+                        blk.open
+                    );
+                }
+            }
+
+            // CR anywhere bails out of the fast path and preserves Keep-mode semantics.
+            let mut cr_hit = vec![b'x'; 63];
+            cr_hit.extend_from_slice(b"\r\nbeta\rgamma\nend");
+            let expected_cr = reference_strip_block(&cr_hit, ld, blk, EmptyLineMode::Keep);
+            for cs in [7, 17, 63, 64, 65, cr_hit.len()] {
+                assert_eq!(
+                    run_chunked(&cr_hit, ld, blk, EmptyLineMode::Keep, cs),
+                    expected_cr,
+                    "cr hit open={:?} ld={ld:?} cs={cs}",
+                    blk.open
+                );
+            }
         }
-        if buf.is_empty() {
-            let _ = stripper.process_chunk(&[], true, &mut out);
-        } else {
-            let consumed = stripper.process_chunk(&buf, true, &mut out);
-            assert_eq!(consumed, buf.len());
-        }
-        out
     }
 
     #[test]

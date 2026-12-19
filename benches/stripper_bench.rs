@@ -123,6 +123,17 @@ fn bench_memmem_simd_multi(b: &mut Bencher) {
 // End-to-End Stripper Throughput Benchmarks (~1 MB datasets)
 // ---------------------------------------------------------------------------
 
+fn run_whole_chunk_bench(b: &mut Bencher, stripper: &mut CommentStripper<'_>, data: &[u8]) {
+    let mut out = Vec::with_capacity(data.len());
+    b.bytes = data.len() as u64;
+
+    b.iter(|| {
+        out.clear();
+        black_box(stripper.process_chunk(black_box(data), true, &mut out));
+        black_box(out.len());
+    });
+}
+
 #[bench]
 fn bench_stripper_no_comments_keep(b: &mut Bencher) {
     // Pure code, no comments, Keep mode -> fast path memcpy test
@@ -134,15 +145,8 @@ fn bench_stripper_no_comments_keep(b: &mut Bencher) {
         chunk.push(b'\n');
     }
 
-    let mut out = Vec::with_capacity(chunk.len());
     let mut stripper = CommentStripper::new(b"#", EmptyLineMode::Keep);
-    b.bytes = chunk.len() as u64;
-
-    b.iter(|| {
-        out.clear();
-        black_box(stripper.process_chunk(black_box(&chunk), true, &mut out));
-        black_box(out.len());
-    });
+    run_whole_chunk_bench(b, &mut stripper, &chunk);
 }
 
 #[bench]
@@ -154,15 +158,8 @@ fn bench_stripper_no_comments_remove(b: &mut Bencher) {
         chunk.push(b'\n');
     }
 
-    let mut out = Vec::with_capacity(chunk.len());
     let mut stripper = CommentStripper::new(b"#", EmptyLineMode::Remove);
-    b.bytes = chunk.len() as u64;
-
-    b.iter(|| {
-        out.clear();
-        black_box(stripper.process_chunk(black_box(&chunk), true, &mut out));
-        black_box(out.len());
-    });
+    run_whole_chunk_bench(b, &mut stripper, &chunk);
 }
 
 #[bench]
@@ -184,43 +181,22 @@ fn bench_stripper_typical_code_1byte_remove(b: &mut Bencher) {
         }
     }
 
-    let mut out = Vec::with_capacity(data.len());
     let mut stripper = CommentStripper::new(b"#", EmptyLineMode::Remove);
-    b.bytes = data.len() as u64;
-
-    b.iter(|| {
-        out.clear();
-        black_box(stripper.process_chunk(black_box(&data), true, &mut out));
-        black_box(out.len());
-    });
+    run_whole_chunk_bench(b, &mut stripper, &data);
 }
 
 #[bench]
 fn bench_stripper_typical_code_remove(b: &mut Bencher) {
     let data = generate_typical_code(1024 * 1024);
-    let mut out = Vec::with_capacity(data.len());
     let mut stripper = CommentStripper::new(b"//", EmptyLineMode::Remove);
-    b.bytes = data.len() as u64;
-
-    b.iter(|| {
-        out.clear();
-        black_box(stripper.process_chunk(black_box(&data), true, &mut out));
-        black_box(out.len());
-    });
+    run_whole_chunk_bench(b, &mut stripper, &data);
 }
 
 #[bench]
 fn bench_stripper_dense_comments_remove(b: &mut Bencher) {
     let data = generate_dense_comment_code(1024 * 1024);
-    let mut out = Vec::with_capacity(data.len());
     let mut stripper = CommentStripper::new(b"//", EmptyLineMode::Remove);
-    b.bytes = data.len() as u64;
-
-    b.iter(|| {
-        out.clear();
-        black_box(stripper.process_chunk(black_box(&data), true, &mut out));
-        black_box(out.len());
-    });
+    run_whole_chunk_bench(b, &mut stripper, &data);
 }
 
 #[bench]
@@ -230,29 +206,15 @@ fn bench_stripper_squeeze_empty(b: &mut Bencher) {
         data.extend_from_slice(b"let val = 42;\n\n\n\n\n");
     }
 
-    let mut out = Vec::with_capacity(data.len());
     let mut stripper = CommentStripper::new(b"#", EmptyLineMode::Squeeze);
-    b.bytes = data.len() as u64;
-
-    b.iter(|| {
-        out.clear();
-        black_box(stripper.process_chunk(black_box(&data), true, &mut out));
-        black_box(out.len());
-    });
+    run_whole_chunk_bench(b, &mut stripper, &data);
 }
 
 #[bench]
 fn bench_stripper_typical_code_squeeze(b: &mut Bencher) {
     let data = generate_typical_code(1024 * 1024);
-    let mut out = Vec::with_capacity(data.len());
     let mut stripper = CommentStripper::new(b"//", EmptyLineMode::Squeeze);
-    b.bytes = data.len() as u64;
-
-    b.iter(|| {
-        out.clear();
-        black_box(stripper.process_chunk(black_box(&data), true, &mut out));
-        black_box(out.len());
-    });
+    run_whole_chunk_bench(b, &mut stripper, &data);
 }
 
 // ---------------------------------------------------------------------------
@@ -302,75 +264,275 @@ fn generate_large_block_comments(target_bytes: usize) -> Vec<u8> {
 #[bench]
 fn bench_block_typical_c_rust_combined(b: &mut Bencher) {
     let data = generate_typical_c_rust_block_code(1024 * 1024);
-    let mut out = Vec::with_capacity(data.len());
     let blk = BlockDelimiter {
         open: b"/*",
         close: b"*/",
         nested: false,
     };
     let mut stripper = CommentStripper::with_block(Some(b"//"), blk, EmptyLineMode::Remove);
-    b.bytes = data.len() as u64;
-
-    b.iter(|| {
-        out.clear();
-        black_box(stripper.process_chunk(black_box(&data), true, &mut out));
-        black_box(out.len());
-    });
+    run_whole_chunk_bench(b, &mut stripper, &data);
 }
 
 #[bench]
 fn bench_block_large_comments_remove(b: &mut Bencher) {
     let data = generate_large_block_comments(1024 * 1024);
-    let mut out = Vec::with_capacity(data.len());
     let blk = BlockDelimiter {
         open: b"/*",
         close: b"*/",
         nested: false,
     };
     let mut stripper = CommentStripper::with_block(None, blk, EmptyLineMode::Remove);
-    b.bytes = data.len() as u64;
-
-    b.iter(|| {
-        out.clear();
-        black_box(stripper.process_chunk(black_box(&data), true, &mut out));
-        black_box(out.len());
-    });
+    run_whole_chunk_bench(b, &mut stripper, &data);
 }
 
 #[bench]
 fn bench_block_large_comments_keep(b: &mut Bencher) {
     let data = generate_large_block_comments(1024 * 1024);
-    let mut out = Vec::with_capacity(data.len());
     let blk = BlockDelimiter {
         open: b"/*",
         close: b"*/",
         nested: false,
     };
     let mut stripper = CommentStripper::with_block(None, blk, EmptyLineMode::Keep);
-    b.bytes = data.len() as u64;
-
-    b.iter(|| {
-        out.clear();
-        black_box(stripper.process_chunk(black_box(&data), true, &mut out));
-        black_box(out.len());
-    });
+    run_whole_chunk_bench(b, &mut stripper, &data);
 }
 
 #[bench]
 fn bench_block_nested_comments_remove(b: &mut Bencher) {
     let data = generate_large_block_comments(1024 * 1024);
-    let mut out = Vec::with_capacity(data.len());
     let blk = BlockDelimiter {
         open: b"/*",
         close: b"*/",
         nested: true,
     };
     let mut stripper = CommentStripper::with_block(Some(b"//"), blk, EmptyLineMode::Remove);
+    run_whole_chunk_bench(b, &mut stripper, &data);
+}
+
+// ---------------------------------------------------------------------------
+// Clean-Keep fast-path benchmarks (comment-free input)
+// ---------------------------------------------------------------------------
+
+fn generate_clean_code(target_bytes: usize) -> Vec<u8> {
+    let lines = [
+        "pub fn compute(value: usize) -> usize {\n",
+        "    let doubled = value * 2;\n",
+        "    doubled + 1\n",
+        "}\n",
+        "fn main() {\n",
+        "    let answer = compute(21);\n",
+        "    println!(\"{}\", answer);\n",
+        "}\n",
+    ];
+
+    let mut buf = Vec::with_capacity(target_bytes);
+    while buf.len() < target_bytes {
+        for line in &lines {
+            buf.extend_from_slice(line.as_bytes());
+        }
+    }
+    buf
+}
+
+#[bench]
+fn bench_stripper_clean_keep_line_2byte(b: &mut Bencher) {
+    let data = generate_clean_code(1024 * 1024);
+    let mut stripper = CommentStripper::new(b"//", EmptyLineMode::Keep);
+    run_whole_chunk_bench(b, &mut stripper, &data);
+}
+
+#[bench]
+fn bench_stripper_clean_keep_line_multibyte(b: &mut Bencher) {
+    let data = generate_clean_code(1024 * 1024);
+    let mut stripper = CommentStripper::new(b"<!--", EmptyLineMode::Keep);
+    run_whole_chunk_bench(b, &mut stripper, &data);
+}
+
+#[bench]
+fn bench_stripper_clean_keep_block(b: &mut Bencher) {
+    let data = generate_clean_code(1024 * 1024);
+    let blk = BlockDelimiter {
+        open: b"/*",
+        close: b"*/",
+        nested: false,
+    };
+    let mut stripper = CommentStripper::with_block(None, blk, EmptyLineMode::Keep);
+    run_whole_chunk_bench(b, &mut stripper, &data);
+}
+
+// ---------------------------------------------------------------------------
+// Streaming chunk-loop benchmarks (mirroring run_stream chunk carry-over)
+// ---------------------------------------------------------------------------
+
+fn run_streaming_bench(
+    b: &mut Bencher,
+    stripper: &mut CommentStripper<'_>,
+    data: &[u8],
+    chunk_size: usize,
+) {
+    let mut out = Vec::with_capacity(data.len() + 64);
+    let mut in_buf: Vec<u8> = Vec::with_capacity(chunk_size + 4096);
     b.bytes = data.len() as u64;
 
     b.iter(|| {
         out.clear();
-        black_box(stripper.process_chunk(black_box(&data), true, &mut out));
+        in_buf.clear();
+        let mut pos = 0;
+        while pos < data.len() {
+            let end = (pos + chunk_size).min(data.len());
+            let is_eof = end == data.len();
+            in_buf.extend_from_slice(&data[pos..end]);
+            let consumed = stripper.process_chunk(black_box(&in_buf), is_eof, &mut out);
+            if consumed > 0 {
+                let remaining = in_buf.len() - consumed;
+                if remaining > 0 {
+                    in_buf.copy_within(consumed.., 0);
+                }
+                in_buf.truncate(remaining);
+            }
+            pos = end;
+            black_box(consumed);
+        }
         black_box(out.len());
     });
+}
+
+#[bench]
+fn bench_stream_typical_code_32k(b: &mut Bencher) {
+    let data = generate_typical_code(1024 * 1024);
+    let mut stripper = CommentStripper::new(b"//", EmptyLineMode::Remove);
+    run_streaming_bench(b, &mut stripper, &data, 32 * 1024);
+}
+
+#[bench]
+fn bench_stream_typical_code_64k(b: &mut Bencher) {
+    let data = generate_typical_code(1024 * 1024);
+    let mut stripper = CommentStripper::new(b"//", EmptyLineMode::Remove);
+    run_streaming_bench(b, &mut stripper, &data, 64 * 1024);
+}
+
+#[bench]
+fn bench_stream_typical_code_128k(b: &mut Bencher) {
+    let data = generate_typical_code(1024 * 1024);
+    let mut stripper = CommentStripper::new(b"//", EmptyLineMode::Remove);
+    run_streaming_bench(b, &mut stripper, &data, 128 * 1024);
+}
+
+#[bench]
+fn bench_stream_typical_code_256k(b: &mut Bencher) {
+    let data = generate_typical_code(1024 * 1024);
+    let mut stripper = CommentStripper::new(b"//", EmptyLineMode::Remove);
+    run_streaming_bench(b, &mut stripper, &data, 256 * 1024);
+}
+
+#[bench]
+fn bench_stream_dense_comments_32k(b: &mut Bencher) {
+    let data = generate_dense_comment_code(1024 * 1024);
+    let mut stripper = CommentStripper::new(b"//", EmptyLineMode::Remove);
+    run_streaming_bench(b, &mut stripper, &data, 32 * 1024);
+}
+
+#[bench]
+fn bench_stream_dense_comments_64k(b: &mut Bencher) {
+    let data = generate_dense_comment_code(1024 * 1024);
+    let mut stripper = CommentStripper::new(b"//", EmptyLineMode::Remove);
+    run_streaming_bench(b, &mut stripper, &data, 64 * 1024);
+}
+
+#[bench]
+fn bench_stream_dense_comments_128k(b: &mut Bencher) {
+    let data = generate_dense_comment_code(1024 * 1024);
+    let mut stripper = CommentStripper::new(b"//", EmptyLineMode::Remove);
+    run_streaming_bench(b, &mut stripper, &data, 128 * 1024);
+}
+
+#[bench]
+fn bench_stream_dense_comments_256k(b: &mut Bencher) {
+    let data = generate_dense_comment_code(1024 * 1024);
+    let mut stripper = CommentStripper::new(b"//", EmptyLineMode::Remove);
+    run_streaming_bench(b, &mut stripper, &data, 256 * 1024);
+}
+
+// ---------------------------------------------------------------------------
+// Small-input / short-line streaming latency benchmarks
+// ---------------------------------------------------------------------------
+
+#[bench]
+fn bench_stream_small_typical_code_1k_chunks(b: &mut Bencher) {
+    let data = generate_typical_code(64 * 1024);
+    let mut stripper = CommentStripper::new(b"//", EmptyLineMode::Remove);
+    run_streaming_bench(b, &mut stripper, &data, 1024);
+}
+
+#[bench]
+fn bench_stream_short_lines_remove(b: &mut Bencher) {
+    let mut data = Vec::with_capacity(256 * 1024);
+    while data.len() < 256 * 1024 {
+        data.extend_from_slice(b"let n = 1;\n");
+    }
+    let mut stripper = CommentStripper::new(b"//", EmptyLineMode::Remove);
+    run_streaming_bench(b, &mut stripper, &data, 64 * 1024);
+}
+
+// ---------------------------------------------------------------------------
+// Realistic combined workloads: heavy inline block comments and CRLF
+// ---------------------------------------------------------------------------
+
+fn generate_heavy_inline_block_code(target_bytes: usize) -> Vec<u8> {
+    let lines = [
+        "let total = sum(/* first */ a, /* second */ b); /* trailing */\n",
+        "if ready { /* fast path */ run(/* args */ 1, 2); }\n",
+        "let value = /* seed */ 42 + /* offset */ 8; // adjust\n",
+        "items.push(/* item */ entry); /* end of loop */\n",
+    ];
+
+    let mut buf = Vec::with_capacity(target_bytes);
+    while buf.len() < target_bytes {
+        for line in &lines {
+            buf.extend_from_slice(line.as_bytes());
+        }
+    }
+    buf
+}
+
+fn convert_to_crlf(input: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(input.len() + input.len() / 32);
+    for &byte in input {
+        if byte == b'\n' {
+            out.push(b'\r');
+        }
+        out.push(byte);
+    }
+    out
+}
+
+#[bench]
+fn bench_block_heavy_inline_comments_remove(b: &mut Bencher) {
+    let data = generate_heavy_inline_block_code(1024 * 1024);
+    let blk = BlockDelimiter {
+        open: b"/*",
+        close: b"*/",
+        nested: false,
+    };
+    let mut stripper = CommentStripper::with_block(Some(b"//"), blk, EmptyLineMode::Remove);
+    run_whole_chunk_bench(b, &mut stripper, &data);
+}
+
+#[bench]
+fn bench_block_crlf_combined_remove(b: &mut Bencher) {
+    let data = convert_to_crlf(&generate_typical_c_rust_block_code(1024 * 1024));
+    let blk = BlockDelimiter {
+        open: b"/*",
+        close: b"*/",
+        nested: false,
+    };
+    let mut stripper = CommentStripper::with_block(Some(b"//"), blk, EmptyLineMode::Remove);
+    run_whole_chunk_bench(b, &mut stripper, &data);
+}
+
+#[bench]
+fn bench_stripper_crlf_typical_remove(b: &mut Bencher) {
+    let data = convert_to_crlf(&generate_typical_code(1024 * 1024));
+    let mut stripper = CommentStripper::new(b"//", EmptyLineMode::Remove);
+    run_whole_chunk_bench(b, &mut stripper, &data);
 }

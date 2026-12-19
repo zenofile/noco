@@ -13,8 +13,8 @@ use crate::simd::BaselineChunk;
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 use crate::simd::{memchr_avx2, memchr2_avx2, memmem_2byte_avx2, memmem_avx2};
 use crate::simd::{
-    memchr_impl, memchr_simd, memchr2_impl, memchr2_simd, memmem_2byte_impl, memmem_2byte_simd,
-    memmem_impl, memmem_simd, memrchr_simd,
+    memchr_impl, memchr_simd, memchr2_impl, memmem_2byte_impl, memmem_2byte_simd, memmem_impl,
+    memmem_simd, memrchr_simd,
 };
 use core::hint::{cold_path, likely, unlikely};
 #[cfg(target_arch = "x86")]
@@ -23,6 +23,20 @@ use std::arch::x86 as x86_arch;
 use std::arch::x86_64 as x86_arch;
 use std::simd::cmp::{SimdPartialEq, SimdPartialOrd};
 use std::simd::prelude::*;
+
+/// Returns `mask >> 1` with the lane-boundary bit supplied from the lookahead byte.
+#[inline(always)]
+#[allow(clippy::inline_always)]
+fn shifted_mask_with_lookahead(mask: u64, next_is_match: bool, lanes: usize) -> u64 {
+    (mask >> 1) | (u64::from(next_is_match) << (lanes - 1))
+}
+
+/// Returns the highest set lane index in a nonzero bitmask.
+#[inline(always)]
+#[allow(clippy::inline_always)]
+const fn last_set_lane(mask: u64) -> usize {
+    63 - mask.leading_zeros() as usize
+}
 
 /// Mode for handling empty/blank lines.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -191,6 +205,15 @@ impl<'a> CommentStripper<'a> {
         }
     }
 
+    /// Returns the first byte of the line-comment delimiter, or `None` if none is configured.
+    #[must_use]
+    pub const fn line_delimiter_first_byte(&self) -> Option<u8> {
+        match &self.mode {
+            StripperMode::LineOnly(searcher) => Some(searcher.first_byte()),
+            StripperMode::Block(blk) => blk.line_delimiter_first_byte(),
+        }
+    }
+
     /// Returns `true` if `buf` ends with a non-empty strict prefix of the block opening delimiter.
     #[must_use]
     pub fn ends_with_block_open_prefix(&self, buf: &[u8]) -> bool {
@@ -239,15 +262,21 @@ impl<'a> CommentStripper<'a> {
         // SAFETY: out has capacity for at least out.len() + chunk.len() + 64 bytes.
         let mut out_ptr = unsafe { out_base.add(out.len()) };
 
-        // Fast path for Keep mode when there are no comments and no CR in the chunk.
-        if self.empty_mode == EmptyLineMode::Keep && is_clean_keep_chunk(searcher, chunk) {
+        // Fused single-pass fast path for Keep mode when the chunk has no CR and no
+        // line-comment delimiter. On the first non-newline event the scanner bails out
+        // without writing so the general path handles the chunk unchanged.
+        if self.empty_mode == EmptyLineMode::Keep {
+            let filter = CleanKeepFilter::line_only(searcher);
             // SAFETY: out_ptr has reserved capacity for chunk.len() + 64 bytes.
-            let consumed = unsafe { process_keep_clean_chunk(chunk, is_eof, &mut out_ptr) };
-            // SAFETY: All bytes up to out_ptr are initialized.
-            unsafe {
-                out.set_len(out_ptr.offset_from_unsigned(out_base));
+            if let Some(consumed) =
+                unsafe { try_process_clean_keep_chunk(filter, chunk, is_eof, &mut out_ptr) }
+            {
+                // SAFETY: All bytes up to out_ptr are initialized.
+                unsafe {
+                    out.set_len(out_ptr.offset_from_unsigned(out_base));
+                }
+                return consumed;
             }
-            return consumed;
         }
 
         // SAFETY: out_ptr has reserved capacity for at least chunk.len() + 64 bytes.
@@ -276,18 +305,582 @@ impl<'a> CommentStripper<'a> {
     }
 }
 
-#[inline(always)]
-#[allow(clippy::inline_always)]
-fn is_clean_keep_chunk(searcher: DelimiterSearcher<'_>, chunk: &[u8]) -> bool {
-    match searcher {
-        DelimiterSearcher::Single(b) => memchr2_simd(b'\r', b, chunk).is_none(),
-        DelimiterSearcher::Two(b0, b1) => {
-            memmem_2byte_simd(b0, b1, chunk).is_none() && memchr_simd(b'\r', chunk).is_none()
-        }
-        DelimiterSearcher::Multi(needle) => {
-            memmem_simd(needle, chunk).is_none() && memchr_simd(b'\r', chunk).is_none()
+/// Delimiter set that invalidates the fused clean-Keep fast path.
+#[derive(Clone, Copy)]
+pub(crate) struct CleanKeepFilter<'a> {
+    line: Option<DelimiterSearcher<'a>>,
+    open: Option<DelimiterSearcher<'a>>,
+}
+
+impl<'a> CleanKeepFilter<'a> {
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    #[must_use]
+    pub(crate) const fn line_only(delim: DelimiterSearcher<'a>) -> Self {
+        Self {
+            line: Some(delim),
+            open: None,
         }
     }
+
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    #[must_use]
+    pub(crate) const fn block(
+        line: Option<DelimiterSearcher<'a>>,
+        open: DelimiterSearcher<'a>,
+    ) -> Self {
+        Self {
+            line,
+            open: Some(open),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct CleanKeepPrepared<V: SimdBlock> {
+    v_cr: V,
+    line_b0: V,
+    line_b1: V,
+    line_b1_byte: u8,
+    open_b0: V,
+    open_b1: V,
+    open_b1_byte: u8,
+    has_multi: bool,
+}
+
+impl<V: SimdBlock> CleanKeepPrepared<V> {
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    fn new(filter: CleanKeepFilter<'_>) -> Self {
+        let line_b0 = filter.line.map_or(b'\0', |d| d.first_byte());
+        let line_b1 = filter.line.and_then(|d| d.second_byte()).unwrap_or(line_b0);
+        let open_b0 = filter.open.map_or(b'\0', |d| d.first_byte());
+        let open_b1 = filter.open.and_then(|d| d.second_byte()).unwrap_or(open_b0);
+        let has_multi = filter
+            .line
+            .is_some_and(|d| matches!(d, DelimiterSearcher::Multi(_)))
+            || filter
+                .open
+                .is_some_and(|d| matches!(d, DelimiterSearcher::Multi(_)));
+        Self {
+            v_cr: V::splat(b'\r'),
+            line_b0: V::splat(line_b0),
+            line_b1: V::splat(line_b1),
+            line_b1_byte: line_b1,
+            open_b0: V::splat(open_b0),
+            open_b1: V::splat(open_b1),
+            open_b1_byte: open_b1,
+            has_multi,
+        }
+    }
+}
+
+/// Returns `true` if `searcher` has a full exact match starting at `pos`.
+///
+/// # Safety
+/// `pos < chunk.len()`.
+#[inline(always)]
+#[allow(clippy::inline_always)]
+fn clean_delim_matches_at(searcher: DelimiterSearcher<'_>, chunk: &[u8], pos: usize) -> bool {
+    matches!(
+        verify_searcher(searcher, chunk, pos, true),
+        MatchStatus::Match
+    )
+}
+
+/// Returns a candidate start bitmask for `searcher` in a full SIMD block, using the
+/// precomputed `(v0, v1)` splats.
+///
+/// # Safety
+/// `block_start + V::LANES <= chunk.len()`.
+#[inline(always)]
+#[allow(clippy::inline_always)]
+pub(crate) unsafe fn match_searcher_prepared<V: SimdBlock>(
+    searcher: DelimiterSearcher<'_>,
+    prepared: (V, V),
+    v: V,
+    chunk: &[u8],
+    block_start: usize,
+) -> u64 {
+    match searcher {
+        DelimiterSearcher::Single(_) => v.eq_mask_sparse(prepared.0),
+        DelimiterSearcher::Two(b0, b1) => {
+            // SAFETY: caller guarantees `block_start + V::LANES <= chunk.len()`.
+            unsafe { match_two_byte_prefix(b0, b1, prepared, v, chunk, block_start) }
+        }
+        DelimiterSearcher::Multi(needle) => {
+            // SAFETY: caller guarantees `block_start + V::LANES <= chunk.len()`.
+            unsafe { match_two_byte_prefix(needle[0], needle[1], prepared, v, chunk, block_start) }
+        }
+    }
+}
+
+/// Verifies candidate start positions from block candidate masks, returning `true` if any
+/// candidate is a full exact delimiter match. Single/two-byte candidates are already exact.
+///
+/// # Safety
+/// Candidate bits must come from a candidate-mask computation at `block_start`.
+#[inline(always)]
+#[allow(clippy::inline_always)]
+unsafe fn clean_delim_candidates_match(
+    searcher: DelimiterSearcher<'_>,
+    chunk: &[u8],
+    block_start: usize,
+    mut candidates: u64,
+) -> bool {
+    match searcher {
+        DelimiterSearcher::Single(_) | DelimiterSearcher::Two(..) => candidates != 0,
+        DelimiterSearcher::Multi(needle) => {
+            while candidates != 0 {
+                let pos = block_start + candidates.trailing_zeros() as usize;
+                // A partial delimiter at chunk end is not a delimiter event, matching the
+                // whole-chunk clean predicate; only a full match invalidates the fast path.
+                // Multi-byte matches can span SIMD block boundaries because verification
+                // reads the full chunk.
+                if matches!(
+                    verify_searcher(DelimiterSearcher::Multi(needle), chunk, pos, true),
+                    MatchStatus::Match
+                ) {
+                    return true;
+                }
+                candidates &= candidates - 1;
+            }
+            false
+        }
+    }
+}
+
+/// Branchless candidate mask for one full interior block whose lookahead byte at
+/// `block_start + V::LANES` is in bounds.
+///
+/// `KIND`: `0` = inactive, `1` = single-byte delimiter, `2` = two-or-more-byte delimiter.
+#[inline(always)]
+#[allow(clippy::inline_always)]
+fn clean_candidates_block<V: SimdBlock, const KIND: u8>(
+    v: V,
+    p0: V,
+    p1: V,
+    b1: u8,
+    next_byte: u8,
+) -> u64 {
+    if const { KIND == 0 } {
+        return 0;
+    }
+    let b0_mask = v.eq_mask_sparse(p0);
+    if const { KIND == 1 } {
+        return b0_mask;
+    }
+    let b1_mask = v.eq_mask_sparse(p1);
+    let b1_shifted = shifted_mask_with_lookahead(b1_mask, next_byte == b1, V::LANES);
+    b0_mask & b1_shifted
+}
+
+/// Returns `true` if a full SIMD block contains CR or any exact delimiter/open match.
+///
+/// This is only reached on candidate events; keeping it out of line avoids duplicating the
+/// shared matcher fast path into every call site of the clean-Keep hot loop.
+///
+/// # Safety
+/// `block_start + V::LANES <= chunk.len()`.
+#[inline(never)]
+unsafe fn clean_block_has_exact_event<V: SimdBlock>(
+    filter: CleanKeepFilter<'_>,
+    prepared: CleanKeepPrepared<V>,
+    chunk: &[u8],
+    block_start: usize,
+) -> bool {
+    // SAFETY: caller guarantees `block_start + V::LANES <= chunk.len()`.
+    let v = unsafe { V::load_unaligned(chunk.as_ptr().add(block_start)) };
+    if v.eq_mask_sparse(prepared.v_cr) != 0 {
+        return true;
+    }
+    if let Some(line) = filter.line {
+        // SAFETY: caller guarantees block bounds.
+        let candidates = unsafe {
+            match_searcher_prepared::<V>(
+                line,
+                (prepared.line_b0, prepared.line_b1),
+                v,
+                chunk,
+                block_start,
+            )
+        };
+        // SAFETY: candidates came from the same block/start.
+        if unsafe { clean_delim_candidates_match(line, chunk, block_start, candidates) } {
+            return true;
+        }
+    }
+    if let Some(open) = filter.open {
+        // SAFETY: caller guarantees block bounds.
+        let candidates = unsafe {
+            match_searcher_prepared::<V>(
+                open,
+                (prepared.open_b0, prepared.open_b1),
+                v,
+                chunk,
+                block_start,
+            )
+        };
+        // SAFETY: candidates came from the same block/start.
+        if unsafe { clean_delim_candidates_match(open, chunk, block_start, candidates) } {
+            return true;
+        }
+    }
+    false
+}
+
+/// Fused single-pass clean-Keep scanner specialized on delimiter shape.
+///
+/// # Safety
+/// Caller guarantees `chunk` is non-empty, `*out_ptr` has capacity for at least
+/// `chunk.len() + 64` bytes, and the target features required by `V` are active.
+#[inline(always)]
+#[allow(clippy::inline_always, clippy::too_many_lines)]
+unsafe fn try_process_clean_keep_inner<V: SimdBlock, const LINE_KIND: u8, const OPEN_KIND: u8>(
+    filter: CleanKeepFilter<'_>,
+    prepared: CleanKeepPrepared<V>,
+    chunk: &[u8],
+    is_eof: bool,
+    out_ptr: &mut *mut u8,
+) -> Option<usize> {
+    let len = chunk.len();
+    let ptr = chunk.as_ptr();
+    let mut block_start = 0usize;
+    let stride = V::LANES * 4;
+
+    // 4x unrolled group loop.
+    //
+    // Single-delimiter chunks only need to know whether CR or the delimiter appears,
+    // so comparison masks are ORed in vector registers across all four blocks before a
+    // single mask test. Other shapes compute per-block candidate bitmasks (which also
+    // support two-byte shift lookahead) and branch once per group.
+    if const { (LINE_KIND == 1 && OPEN_KIND == 0) || (LINE_KIND == 0 && OPEN_KIND == 1) } {
+        let delim_v = if const { LINE_KIND == 1 } {
+            prepared.line_b0
+        } else {
+            prepared.open_b0
+        };
+        while block_start + stride <= len {
+            let base = block_start;
+            // SAFETY: `base + 4 * V::LANES <= len`.
+            let blocks = unsafe {
+                let p = ptr.add(base);
+                [
+                    V::load_unaligned(p),
+                    V::load_unaligned(p.add(V::LANES)),
+                    V::load_unaligned(p.add(V::LANES * 2)),
+                    V::load_unaligned(p.add(V::LANES * 3)),
+                ]
+            };
+            if V::any_eq2_4(blocks, prepared.v_cr, delim_v) {
+                return None;
+            }
+            block_start += stride;
+        }
+    } else {
+        // Requiring one lookahead byte past the four blocks keeps all loads and two-byte
+        // delimiter shift lookaheads in bounds without per-block checks.
+        while block_start + stride < len {
+            let base = block_start;
+            // SAFETY: `base + 4 * V::LANES < len`, so four loads and four lookahead bytes are valid.
+            let (v0, v1, v2, v3, next0, next1, next2, next3) = unsafe {
+                let p = ptr.add(base);
+                (
+                    V::load_unaligned(p),
+                    V::load_unaligned(p.add(V::LANES)),
+                    V::load_unaligned(p.add(V::LANES * 2)),
+                    V::load_unaligned(p.add(V::LANES * 3)),
+                    *p.add(V::LANES),
+                    *p.add(V::LANES * 2),
+                    *p.add(V::LANES * 3),
+                    *p.add(V::LANES * 4),
+                )
+            };
+
+            let e0 = v0.eq_mask_sparse(prepared.v_cr)
+                | clean_candidates_block::<V, LINE_KIND>(
+                    v0,
+                    prepared.line_b0,
+                    prepared.line_b1,
+                    prepared.line_b1_byte,
+                    next0,
+                )
+                | clean_candidates_block::<V, OPEN_KIND>(
+                    v0,
+                    prepared.open_b0,
+                    prepared.open_b1,
+                    prepared.open_b1_byte,
+                    next0,
+                );
+            let e1 = v1.eq_mask_sparse(prepared.v_cr)
+                | clean_candidates_block::<V, LINE_KIND>(
+                    v1,
+                    prepared.line_b0,
+                    prepared.line_b1,
+                    prepared.line_b1_byte,
+                    next1,
+                )
+                | clean_candidates_block::<V, OPEN_KIND>(
+                    v1,
+                    prepared.open_b0,
+                    prepared.open_b1,
+                    prepared.open_b1_byte,
+                    next1,
+                );
+            let e2 = v2.eq_mask_sparse(prepared.v_cr)
+                | clean_candidates_block::<V, LINE_KIND>(
+                    v2,
+                    prepared.line_b0,
+                    prepared.line_b1,
+                    prepared.line_b1_byte,
+                    next2,
+                )
+                | clean_candidates_block::<V, OPEN_KIND>(
+                    v2,
+                    prepared.open_b0,
+                    prepared.open_b1,
+                    prepared.open_b1_byte,
+                    next2,
+                );
+            let e3 = v3.eq_mask_sparse(prepared.v_cr)
+                | clean_candidates_block::<V, LINE_KIND>(
+                    v3,
+                    prepared.line_b0,
+                    prepared.line_b1,
+                    prepared.line_b1_byte,
+                    next3,
+                )
+                | clean_candidates_block::<V, OPEN_KIND>(
+                    v3,
+                    prepared.open_b0,
+                    prepared.open_b1,
+                    prepared.open_b1_byte,
+                    next3,
+                );
+
+            // Any CR or single/two-byte candidate is an exact event; for multi-byte delimiters
+            // candidate prefixes need exact verification so only full matches bail out.
+            if unlikely((e0 | e1 | e2 | e3) != 0) {
+                if !prepared.has_multi {
+                    return None;
+                }
+                // SAFETY: all four blocks are in bounds; exact verification handles cross-block
+                // matches because it reads from the full chunk.
+                if unsafe {
+                    clean_block_has_exact_event::<V>(filter, prepared, chunk, base)
+                        || clean_block_has_exact_event::<V>(
+                            filter,
+                            prepared,
+                            chunk,
+                            base + V::LANES,
+                        )
+                        || clean_block_has_exact_event::<V>(
+                            filter,
+                            prepared,
+                            chunk,
+                            base + V::LANES * 2,
+                        )
+                        || clean_block_has_exact_event::<V>(
+                            filter,
+                            prepared,
+                            chunk,
+                            base + V::LANES * 3,
+                        )
+                } {
+                    return None;
+                }
+            }
+
+            block_start += stride;
+        }
+    }
+
+    // Leftover full blocks use the bounds-checked exact block path.
+    while block_start + V::LANES <= len {
+        // SAFETY: `block_start + V::LANES <= len`.
+        if unsafe { clean_block_has_exact_event::<V>(filter, prepared, chunk, block_start) } {
+            return None;
+        }
+        block_start += V::LANES;
+    }
+
+    // Scalar tail: reject CR or any complete delimiter whose start lies in the tail.
+    // Delimiters starting in the final full block were already verified against the entire
+    // chunk, so matches spanning the block/tail boundary are covered.
+    let mut pos = block_start;
+    while pos < len {
+        // SAFETY: `pos < len`.
+        let b = unsafe { *chunk.get_unchecked(pos) };
+        if b == b'\r' {
+            return None;
+        }
+        if let Some(line) = filter.line
+            && b == line.first_byte()
+            && clean_delim_matches_at(line, chunk, pos)
+        {
+            return None;
+        }
+        if let Some(open) = filter.open
+            && b == open.first_byte()
+            && clean_delim_matches_at(open, chunk, pos)
+        {
+            return None;
+        }
+        pos += 1;
+    }
+
+    // The old fast path found the final newline with a reverse search from the chunk end,
+    // which stops after the last (usually short) line. Tracking newline masks across the
+    // whole fused scan costs more than that tail scan for non-EOF chunks.
+    let last_nl = if is_eof {
+        None
+    } else {
+        memrchr_simd(b'\n', chunk)
+    };
+
+    // SAFETY: callers guarantee output capacity and `chunk` is non-empty.
+    Some(unsafe { process_keep_clean_chunk(chunk, is_eof, last_nl, out_ptr) })
+}
+
+#[inline(always)]
+#[allow(clippy::inline_always)]
+const fn clean_delim_kind(searcher: DelimiterSearcher<'_>) -> u8 {
+    if matches!(searcher, DelimiterSearcher::Single(_)) {
+        1
+    } else {
+        2
+    }
+}
+
+/// Dispatches the fused scanner over delimiter shapes so the hot block loop has no
+/// per-delimiter kind branches.
+///
+/// # Safety
+/// Caller guarantees capacity, non-empty chunk, and `V` target features.
+#[inline(always)]
+#[allow(clippy::inline_always)]
+unsafe fn try_process_clean_keep_dispatch<V: SimdBlock>(
+    filter: CleanKeepFilter<'_>,
+    prepared: CleanKeepPrepared<V>,
+    chunk: &[u8],
+    is_eof: bool,
+    out_ptr: &mut *mut u8,
+) -> Option<usize> {
+    let line_kind = filter.line.map_or(0, clean_delim_kind);
+    let open_kind = filter.open.map_or(0, clean_delim_kind);
+    // SAFETY: caller guarantees capacity, non-empty chunk, and `V` target features.
+    unsafe {
+        match (line_kind, open_kind) {
+            (1, 0) => {
+                try_process_clean_keep_inner::<V, 1, 0>(filter, prepared, chunk, is_eof, out_ptr)
+            }
+            (2, 0) => {
+                try_process_clean_keep_inner::<V, 2, 0>(filter, prepared, chunk, is_eof, out_ptr)
+            }
+            (0, 1) => {
+                try_process_clean_keep_inner::<V, 0, 1>(filter, prepared, chunk, is_eof, out_ptr)
+            }
+            (0, 2) => {
+                try_process_clean_keep_inner::<V, 0, 2>(filter, prepared, chunk, is_eof, out_ptr)
+            }
+            (1, 1) => {
+                try_process_clean_keep_inner::<V, 1, 1>(filter, prepared, chunk, is_eof, out_ptr)
+            }
+            (1, 2) => {
+                try_process_clean_keep_inner::<V, 1, 2>(filter, prepared, chunk, is_eof, out_ptr)
+            }
+            (2, 1) => {
+                try_process_clean_keep_inner::<V, 2, 1>(filter, prepared, chunk, is_eof, out_ptr)
+            }
+            (2, 2) => {
+                try_process_clean_keep_inner::<V, 2, 2>(filter, prepared, chunk, is_eof, out_ptr)
+            }
+            _ => unreachable!("clean-Keep filter must contain at least one delimiter"),
+        }
+    }
+}
+
+/// Fused single-pass clean-Keep scanner over `V`.
+///
+/// # Safety
+/// Caller guarantees `chunk` is non-empty, `*out_ptr` has capacity for at least
+/// `chunk.len() + 64` bytes, and the target features required by `V` are active.
+#[inline(always)]
+#[allow(clippy::inline_always)]
+unsafe fn try_process_clean_keep_simd<V: SimdBlock>(
+    filter: CleanKeepFilter<'_>,
+    chunk: &[u8],
+    is_eof: bool,
+    out_ptr: &mut *mut u8,
+) -> Option<usize> {
+    let prepared = CleanKeepPrepared::<V>::new(filter);
+    // SAFETY: caller guarantees capacity and `V` target features.
+    unsafe { try_process_clean_keep_dispatch::<V>(filter, prepared, chunk, is_eof, out_ptr) }
+}
+
+/// Fused single-pass clean-Keep fast path over the runtime-selected SIMD backend.
+///
+/// Returns `Some(consumed)` after scanning `chunk` once and copying the consumed prefix once.
+/// Returns `None` on the first non-newline event (`\r`, comment delimiter, or block opener),
+/// leaving output untouched for the general path.
+///
+/// # Safety
+/// Caller guarantees `chunk` is non-empty and `*out_ptr` has capacity for at least
+/// `chunk.len() + 64` bytes.
+pub(crate) unsafe fn try_process_clean_keep_chunk(
+    filter: CleanKeepFilter<'_>,
+    chunk: &[u8],
+    is_eof: bool,
+    out_ptr: &mut *mut u8,
+) -> Option<usize> {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        // A single-byte delimiter scan is faster with the AVX2 backend on current x86
+        // hardware: the AVX-512BW loop is a chain of k-mask comparisons and ORs, while the
+        // AVX2 loop uses cheaper vector ORs. Two/multi-byte and mixed filters still benefit
+        // from the 64-byte AVX-512BW scanner.
+        let single_delimiter_only = matches!(
+            (&filter.line, &filter.open),
+            (Some(DelimiterSearcher::Single(_)), None) | (None, Some(DelimiterSearcher::Single(_)))
+        );
+        if !single_delimiter_only && std::arch::is_x86_feature_detected!("avx512bw") {
+            // Clean-Keep only uses 64-lane equality masks; AVX-512BW (`u8x64`) is sufficient
+            // and matches the VBMI2 backend's generated code, so avoid duplicating it.
+            // SAFETY: AVX-512BW verified above; caller guarantees capacity.
+            return unsafe { try_process_clean_keep_avx512(filter, chunk, is_eof, out_ptr) };
+        }
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 support verified above; caller guarantees capacity.
+            return unsafe { try_process_clean_keep_avx2(filter, chunk, is_eof, out_ptr) };
+        }
+    }
+    // SAFETY: caller guarantees capacity and `BaselineBlock` needs no extra target features.
+    unsafe { try_process_clean_keep_simd::<BaselineBlock>(filter, chunk, is_eof, out_ptr) }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx512bw")]
+unsafe fn try_process_clean_keep_avx512(
+    filter: CleanKeepFilter<'_>,
+    chunk: &[u8],
+    is_eof: bool,
+    out_ptr: &mut *mut u8,
+) -> Option<usize> {
+    // SAFETY: caller guarantees capacity.
+    unsafe { try_process_clean_keep_simd::<u8x64>(filter, chunk, is_eof, out_ptr) }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+unsafe fn try_process_clean_keep_avx2(
+    filter: CleanKeepFilter<'_>,
+    chunk: &[u8],
+    is_eof: bool,
+    out_ptr: &mut *mut u8,
+) -> Option<usize> {
+    // SAFETY: caller guarantees capacity.
+    unsafe { try_process_clean_keep_simd::<Avx2Block>(filter, chunk, is_eof, out_ptr) }
 }
 
 /// # Safety
@@ -336,15 +929,17 @@ unsafe fn dispatch_by_mode(
     }
 }
 
-/// Fast path for clean chunks in `Keep` mode without comments or CR.
+/// Copies an already-verified clean `Keep` chunk using its precomputed `last_nl`.
 ///
 /// # Safety
-/// Caller guarantees `chunk` is non-empty and `*out_ptr` has capacity for at least `chunk.len() + 1` bytes.
+/// Caller guarantees `chunk` is non-empty and `*out_ptr` has capacity for at least
+/// `chunk.len() + 1` bytes. When `!is_eof`, `last_nl` must be the last newline in `chunk`.
 #[inline(always)]
 #[allow(clippy::inline_always)]
-pub(crate) unsafe fn process_keep_clean_chunk(
+unsafe fn process_keep_clean_chunk(
     chunk: &[u8],
     is_eof: bool,
+    last_nl: Option<usize>,
     out_ptr: &mut *mut u8,
 ) -> usize {
     if is_eof {
@@ -360,7 +955,7 @@ pub(crate) unsafe fn process_keep_clean_chunk(
         return chunk.len();
     }
 
-    if let Some(last_nl) = memrchr_simd(b'\n', chunk) {
+    if let Some(last_nl) = last_nl {
         let consumed = last_nl + 1;
         // SAFETY: *out_ptr has capacity for consumed bytes.
         unsafe {
@@ -458,6 +1053,18 @@ pub(crate) trait SimdBlock: Copy {
 
     fn gt_mask(self, other: Self) -> u64;
 
+    /// Returns `true` if any lane in any of the four `blocks` equals `a` or `b`.
+    ///
+    /// The default extracts one bitmask per comparison; vector backends override this to
+    /// OR comparison masks across all four blocks before a single mask test.
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    fn any_eq2_4(blocks: [Self; 4], a: Self, b: Self) -> bool {
+        blocks
+            .iter()
+            .any(|&v| v.eq_mask(a) != 0 || v.eq_mask(b) != 0)
+    }
+
     /// Compacts all bytes whose bit in `keep_mask` is `1` contiguously into `dst`,
     /// returning the number of kept bytes written (`keep_mask.count_ones() as usize`).
     ///
@@ -494,6 +1101,31 @@ pub(crate) trait SimdBlock: Copy {
     unsafe fn find_multi(needle: &[u8], haystack: &[u8]) -> Option<usize>;
 }
 
+macro_rules! impl_any_eq2_4 {
+    (plain) => {
+        #[inline(always)]
+        #[allow(clippy::inline_always)]
+        fn any_eq2_4(blocks: [Self; 4], a: Self, b: Self) -> bool {
+            let m0 = blocks[0].simd_eq(a) | blocks[0].simd_eq(b);
+            let m1 = blocks[1].simd_eq(a) | blocks[1].simd_eq(b);
+            let m2 = blocks[2].simd_eq(a) | blocks[2].simd_eq(b);
+            let m3 = blocks[3].simd_eq(a) | blocks[3].simd_eq(b);
+            (m0 | m1 | m2 | m3).any()
+        }
+    };
+    (wrapped) => {
+        #[inline(always)]
+        #[allow(clippy::inline_always)]
+        fn any_eq2_4(blocks: [Self; 4], a: Self, b: Self) -> bool {
+            let m0 = blocks[0].0.simd_eq(a.0) | blocks[0].0.simd_eq(b.0);
+            let m1 = blocks[1].0.simd_eq(a.0) | blocks[1].0.simd_eq(b.0);
+            let m2 = blocks[2].0.simd_eq(a.0) | blocks[2].0.simd_eq(b.0);
+            let m3 = blocks[3].0.simd_eq(a.0) | blocks[3].0.simd_eq(b.0);
+            (m0 | m1 | m2 | m3).any()
+        }
+    };
+}
+
 macro_rules! impl_simd_block {
     ($vec:ty, $lanes:expr, avx2_search) => {
         impl SimdBlock for $vec {
@@ -524,6 +1156,8 @@ macro_rules! impl_simd_block {
             fn gt_mask(self, other: Self) -> u64 {
                 self.simd_gt(other).to_bitmask()
             }
+
+            impl_any_eq2_4!(plain);
 
             #[inline(always)]
             #[allow(clippy::inline_always)]
@@ -583,6 +1217,8 @@ macro_rules! impl_simd_block {
             fn gt_mask(self, other: Self) -> u64 {
                 self.simd_gt(other).to_bitmask()
             }
+
+            impl_any_eq2_4!(plain);
 
             #[inline(always)]
             #[allow(clippy::inline_always)]
@@ -651,6 +1287,8 @@ impl SimdBlock for Avx512Vbmi2 {
     fn gt_mask(self, other: Self) -> u64 {
         self.0.simd_gt(other.0).to_bitmask()
     }
+
+    impl_any_eq2_4!(wrapped);
 
     #[inline(always)]
     #[allow(clippy::inline_always)]
@@ -732,6 +1370,8 @@ impl SimdBlock for Avx2Block {
     fn gt_mask(self, other: Self) -> u64 {
         self.0.simd_gt(other.0).to_bitmask()
     }
+
+    impl_any_eq2_4!(wrapped);
 
     #[inline(always)]
     #[allow(clippy::inline_always, clippy::cast_ptr_alignment)]
@@ -1001,6 +1641,174 @@ pub(crate) type BaselineBlock = u8x16;
 // Delimiter matchers
 // ---------------------------------------------------------------------------
 
+/// Returns a bitmask whose bit `i` is set iff the byte at `block_start + i + 1`
+/// equals `b1`, matching a 2-byte prefix starting at lane `i`.
+///
+/// When `b0 == b1`, the shifted mask derives from `b0_mask` plus the scalar lookahead
+/// byte at `block_start + V::LANES`, avoiding a second vector load. Otherwise interior
+/// full blocks with a lookahead byte use an unaligned vector load starting one byte ahead.
+/// The final full block at chunk end has no lookahead byte, so it falls back to shifting
+/// the in-block second-byte mask with a zero top bit.
+///
+/// # Safety
+/// `block_start + V::LANES <= chunk.len()`.
+#[inline(always)]
+#[allow(clippy::inline_always)]
+pub(crate) unsafe fn shifted_second_byte_mask<V: SimdBlock>(
+    b0: u8,
+    b1: u8,
+    prepared: (V, V),
+    b0_mask: u64,
+    v: V,
+    chunk: &[u8],
+    block_start: usize,
+) -> u64 {
+    let (_, v1) = prepared;
+    let next_pos = block_start + V::LANES;
+    if b0 == b1 {
+        let next_is_b1 = next_pos < chunk.len()
+            // SAFETY: `next_pos < chunk.len()`.
+            && unsafe { *chunk.get_unchecked(next_pos) } == b1;
+        return shifted_mask_with_lookahead(b0_mask, next_is_b1, V::LANES);
+    }
+    if next_pos < chunk.len() {
+        // SAFETY: caller guarantees `block_start + V::LANES <= chunk.len()` and
+        // `next_pos < chunk.len()`, so reading `V::LANES` bytes at `block_start + 1`
+        // stays within the chunk (`block_start + 1 + V::LANES <= chunk.len()`).
+        let next = unsafe { V::load_unaligned(chunk.as_ptr().add(block_start + 1)) };
+        next.eq_mask_sparse(v1)
+    } else {
+        let b1_mask = v.eq_mask_sparse(v1);
+        shifted_mask_with_lookahead(b1_mask, false, V::LANES)
+    }
+}
+
+/// Refines a shared first-byte candidate mask `b0_mask` for two delimiters whose first
+/// byte is `b0`, returning their final candidate masks. Each delimiter supplies its second
+/// byte (`None` for a single-byte delimiter) and prepared second-byte splat; the +1
+/// lookahead is loaded at most once and delimiters with `b1 == b0` use the scalar
+/// lookahead path instead of a vector compare.
+///
+/// # Safety
+/// `block_start + V::LANES <= chunk.len()`.
+#[inline(always)]
+#[allow(clippy::inline_always)]
+pub(crate) unsafe fn match_shared_first_byte_pair<V: SimdBlock>(
+    b0: u8,
+    (b1_a, b1_b): (Option<u8>, Option<u8>),
+    (v1_a, v1_b): (V, V),
+    b0_mask: u64,
+    v: V,
+    chunk: &[u8],
+    block_start: usize,
+) -> (u64, u64) {
+    let next_pos = block_start + V::LANES;
+    if next_pos < chunk.len() {
+        // SAFETY: `next_pos < chunk.len()`.
+        let next_scalar = unsafe { *chunk.get_unchecked(next_pos) };
+        let a_needs_vec = b1_a.is_some_and(|b1| b1 != b0);
+        let b_needs_vec = b1_b.is_some_and(|b1| b1 != b0);
+        if a_needs_vec || b_needs_vec {
+            // SAFETY: `block_start + V::LANES <= chunk.len()` and `next_pos < chunk.len()`,
+            // so reading `V::LANES` bytes at `block_start + 1` stays in bounds.
+            let next = unsafe { V::load_unaligned(chunk.as_ptr().add(block_start + 1)) };
+            let ma = match b1_a {
+                None => b0_mask,
+                Some(b1) if b1 == b0 => {
+                    let shifted = shifted_mask_with_lookahead(b0_mask, next_scalar == b1, V::LANES);
+                    b0_mask & shifted
+                }
+                Some(_) => b0_mask & next.eq_mask_sparse(v1_a),
+            };
+            let mb = match b1_b {
+                None => b0_mask,
+                Some(b1) if b1 == b0 => {
+                    let shifted = shifted_mask_with_lookahead(b0_mask, next_scalar == b1, V::LANES);
+                    b0_mask & shifted
+                }
+                Some(_) => b0_mask & next.eq_mask_sparse(v1_b),
+            };
+            return (ma, mb);
+        }
+        let ma = b1_a.map_or(b0_mask, |b1| {
+            let shifted = shifted_mask_with_lookahead(b0_mask, next_scalar == b1, V::LANES);
+            b0_mask & shifted
+        });
+        let mb = b1_b.map_or(b0_mask, |b1| {
+            let shifted = shifted_mask_with_lookahead(b0_mask, next_scalar == b1, V::LANES);
+            b0_mask & shifted
+        });
+        (ma, mb)
+    } else {
+        let ma = match b1_a {
+            None => b0_mask,
+            Some(b1) if b1 == b0 => b0_mask & shifted_mask_with_lookahead(b0_mask, false, V::LANES),
+            Some(_) => {
+                let shifted = shifted_mask_with_lookahead(v.eq_mask_sparse(v1_a), false, V::LANES);
+                b0_mask & shifted
+            }
+        };
+        let mb = match b1_b {
+            None => b0_mask,
+            Some(b1) if b1 == b0 => b0_mask & shifted_mask_with_lookahead(b0_mask, false, V::LANES),
+            Some(_) => {
+                let shifted = shifted_mask_with_lookahead(v.eq_mask_sparse(v1_b), false, V::LANES);
+                b0_mask & shifted
+            }
+        };
+        (ma, mb)
+    }
+}
+
+/// Computes final candidate masks for two delimiters sharing the same first byte `b0`
+/// and two explicit second bytes, loading the +1 lookahead vector at most once. Uses the
+/// `b0_mask` scalar-lookahead fast path for delimiters whose second byte equals `b0`.
+///
+/// # Safety
+/// `block_start + V::LANES <= chunk.len()`.
+#[inline(always)]
+#[allow(clippy::inline_always)]
+pub(crate) unsafe fn match_two_second_bytes<V: SimdBlock>(
+    b0: u8,
+    (b1_a, b1_b): (u8, u8),
+    (v1_a, v1_b): (V, V),
+    b0_mask: u64,
+    v: V,
+    chunk: &[u8],
+    block_start: usize,
+) -> (u64, u64) {
+    let next_pos = block_start + V::LANES;
+    if next_pos < chunk.len() {
+        // SAFETY: `next_pos < chunk.len()`, and `block_start + V::LANES <= chunk.len()`
+        // guarantees reading `V::LANES` bytes at `block_start + 1` stays in bounds.
+        let next_scalar = unsafe { *chunk.get_unchecked(next_pos) };
+        let next = unsafe { V::load_unaligned(chunk.as_ptr().add(block_start + 1)) };
+        let sa = if b0 == b1_a {
+            shifted_mask_with_lookahead(b0_mask, next_scalar == b1_a, V::LANES)
+        } else {
+            next.eq_mask_sparse(v1_a)
+        };
+        let sb = if b0 == b1_b {
+            shifted_mask_with_lookahead(b0_mask, next_scalar == b1_b, V::LANES)
+        } else {
+            next.eq_mask_sparse(v1_b)
+        };
+        (b0_mask & sa, b0_mask & sb)
+    } else {
+        let sa = if b0 == b1_a {
+            shifted_mask_with_lookahead(b0_mask, false, V::LANES)
+        } else {
+            shifted_mask_with_lookahead(v.eq_mask_sparse(v1_a), false, V::LANES)
+        };
+        let sb = if b0 == b1_b {
+            shifted_mask_with_lookahead(b0_mask, false, V::LANES)
+        } else {
+            shifted_mask_with_lookahead(v.eq_mask_sparse(v1_b), false, V::LANES)
+        };
+        (b0_mask & sa, b0_mask & sb)
+    }
+}
+
 /// Shared 2-byte prefix bitmask matcher used by both `TwoDelim` and `MultiDelim`.
 ///
 /// # Safety
@@ -1019,15 +1827,9 @@ pub(crate) unsafe fn match_two_byte_prefix<V: SimdBlock>(
     if b0_mask == 0 {
         return 0;
     }
-    let b1_mask = if b0 == b1 {
-        b0_mask
-    } else {
-        v.eq_mask_sparse(prepared.1)
-    };
-    let next_pos = block_start + V::LANES;
-    // SAFETY: `next_pos < chunk.len()` is checked before dereferencing.
-    let next_is_b1 = next_pos < chunk.len() && unsafe { *chunk.get_unchecked(next_pos) } == b1;
-    let b1_shifted = (b1_mask >> 1) | (u64::from(next_is_b1) << (V::LANES - 1));
+    // SAFETY: caller guarantees `block_start + V::LANES <= chunk.len()`.
+    let b1_shifted =
+        unsafe { shifted_second_byte_mask(b0, b1, prepared, b0_mask, v, chunk, block_start) };
     b0_mask & b1_shifted
 }
 
@@ -1036,6 +1838,67 @@ pub(crate) enum MatchStatus {
     Match,
     NoMatch,
     Incomplete,
+}
+
+/// Classifies a candidate delimiter match at `pos`, including whether a partial match at
+/// chunk end should wait for more bytes when `!is_eof`.
+///
+/// # Safety
+/// `pos < chunk.len()`.
+#[inline(always)]
+#[allow(clippy::inline_always)]
+pub(crate) fn verify_searcher(
+    searcher: DelimiterSearcher<'_>,
+    chunk: &[u8],
+    pos: usize,
+    is_eof: bool,
+) -> MatchStatus {
+    match searcher {
+        DelimiterSearcher::Single(b) => {
+            // SAFETY: `pos < chunk.len()` guaranteed by caller.
+            if unsafe { *chunk.get_unchecked(pos) } == b {
+                MatchStatus::Match
+            } else {
+                MatchStatus::NoMatch
+            }
+        }
+        DelimiterSearcher::Two(b0, b1) => {
+            // SAFETY: `pos < chunk.len()` guaranteed by caller.
+            if unsafe { *chunk.get_unchecked(pos) } != b0 {
+                return MatchStatus::NoMatch;
+            }
+            if likely(pos + 1 < chunk.len()) {
+                // SAFETY: `pos + 1 < chunk.len()`.
+                if unsafe { *chunk.get_unchecked(pos + 1) } == b1 {
+                    MatchStatus::Match
+                } else {
+                    MatchStatus::NoMatch
+                }
+            } else if is_eof {
+                MatchStatus::NoMatch
+            } else {
+                MatchStatus::Incomplete
+            }
+        }
+        DelimiterSearcher::Multi(needle) => {
+            let rem = chunk.len() - pos;
+            if likely(rem >= needle.len()) {
+                // SAFETY: `pos + needle.len() <= chunk.len()`.
+                if unsafe { chunk.get_unchecked(pos..pos + needle.len()) } == needle {
+                    MatchStatus::Match
+                } else {
+                    MatchStatus::NoMatch
+                }
+            } else if !is_eof
+                // SAFETY: `rem == chunk.len() - pos < needle.len()`.
+                && unsafe { chunk.get_unchecked(pos..) == needle.get_unchecked(..rem) }
+            {
+                MatchStatus::Incomplete
+            } else {
+                MatchStatus::NoMatch
+            }
+        }
+    }
 }
 
 trait DelimMatcher: Copy {
@@ -1239,7 +2102,9 @@ unsafe fn dispatch_process<M: Mode, D: DelimMatcher>(
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
         if std::arch::is_x86_feature_detected!("avx512bw") {
-            if std::arch::is_x86_feature_detected!("avx512vbmi2") {
+            // Keep mode never compacts, so the VBMI2 backend generates code identical to
+            // the AVX-512BW backend; only pay for the extra instantiation in non-Keep modes.
+            if !M::IS_KEEP && std::arch::is_x86_feature_detected!("avx512vbmi2") {
                 // SAFETY: AVX-512BW + AVX-512VBMI2 support verified above; caller guarantees out_ptr capacity.
                 return unsafe {
                     process_avx512_vbmi2::<M, D>(delim, consecutive_empty, chunk, is_eof, out_ptr)
@@ -1402,7 +2267,7 @@ pub(crate) unsafe fn try_skip_clean_block<V: SimdBlock, M: Mode>(
             unsafe { cr_before_nl_mask(ptr, block_start, v, v_cr, nl_mask, 0, false) };
         if likely(cr_before_nl == 0) {
             if nl_mask != 0 {
-                let last_nl = 63 - nl_mask.leading_zeros() as usize;
+                let last_nl = last_set_lane(nl_mask);
                 state.line_start = block_start + last_nl + 1;
             }
             return true;
@@ -1513,7 +2378,7 @@ unsafe fn process_simd<V: SimdBlock, M: Mode, D: DelimMatcher>(
     }
 
     // SAFETY: `state.copy_start <= state.line_start <= block_start <= len`, capacity guaranteed.
-    unsafe { process_tail::<M, D>(delim, chunk, is_eof, block_start, &mut state) }
+    unsafe { process_tail::<V, M, D>(delim, chunk, is_eof, block_start, &mut state) }
 }
 
 /// Processes a block containing at least one delimiter candidate or CRLF.
@@ -1604,7 +2469,7 @@ unsafe fn process_general_block<V: SimdBlock, M: Mode, D: DelimMatcher>(
         let Some((found_v, found_nl_mask, nl_bit)) = found else {
             // SAFETY: `comment_start.max(scan_block) <= len`.
             let Some(next_line) = (unsafe {
-                finish_comment_in_tail::<M>(
+                finish_comment_in_tail::<V, M>(
                     chunk,
                     comment_start.max(scan_block),
                     event_pos,
@@ -1718,7 +2583,7 @@ unsafe fn handle_comment_free_block<V: SimdBlock, M: Mode>(
 ) {
     if maybe_blank_nls == 0 {
         if nl_mask != 0 {
-            let last_nl = 63 - nl_mask.leading_zeros() as usize;
+            let last_nl = last_set_lane(nl_mask);
             state.line_start = block_start + last_nl + 1;
             if M::IS_SQUEEZE {
                 *state.consecutive_empty = false;
@@ -1780,7 +2645,7 @@ unsafe fn handle_pure_empty_block<V: SimdBlock, M: Mode>(
         pure_empty
     };
 
-    let last_nl = 63 - nl_mask.leading_zeros() as usize;
+    let last_nl = last_set_lane(nl_mask);
     let new_line_start = block_start + last_nl + 1;
 
     if drop_mask == 0 {
@@ -1921,7 +2786,7 @@ unsafe fn handle_mixed_blank_block<V: SimdBlock, M: Mode>(
         let prior_mask = (1u64 << bit) - (1u64 << prev_end_bit);
         let prior_nls = nl_mask & prior_mask;
         if prior_nls != 0 {
-            let last_prior_nl = 63 - prior_nls.leading_zeros() as usize;
+            let last_prior_nl = last_set_lane(prior_nls);
             state.line_start = block_start + last_prior_nl + 1;
             if M::IS_SQUEEZE {
                 *state.consecutive_empty = false;
@@ -1963,7 +2828,7 @@ unsafe fn handle_mixed_blank_block<V: SimdBlock, M: Mode>(
     if prev_end_bit < V::LANES {
         let tail_nls = nl_mask & (!0u64 << prev_end_bit);
         if tail_nls != 0 {
-            let last_tail_nl = 63 - tail_nls.leading_zeros() as usize;
+            let last_tail_nl = last_set_lane(tail_nls);
             state.line_start = block_start + last_tail_nl + 1;
             if M::IS_SQUEEZE {
                 *state.consecutive_empty = false;
@@ -2104,10 +2969,11 @@ pub(crate) unsafe fn scan_comment_next_blocks<V: SimdBlock>(
 ///
 /// # Safety
 /// `state.copy_start <= state.line_start <= event_pos < chunk.len()`, `search_from <= chunk.len()`,
-/// and `*state.out_ptr` has sufficient reserved capacity.
+/// `*state.out_ptr` has sufficient reserved capacity, and caller must be executing under the
+/// target features required by `V`.
 #[inline(always)]
 #[allow(clippy::inline_always)]
-pub(crate) unsafe fn finish_comment_in_tail<M: Mode>(
+pub(crate) unsafe fn finish_comment_in_tail<V: SimdBlock, M: Mode>(
     chunk: &[u8],
     search_from: usize,
     event_pos: usize,
@@ -2116,7 +2982,8 @@ pub(crate) unsafe fn finish_comment_in_tail<M: Mode>(
 ) -> Option<usize> {
     // SAFETY: `search_from <= chunk.len()`.
     let rest = unsafe { chunk.get_unchecked(search_from..) };
-    if let Some(rel_nl) = memchr_simd(b'\n', rest) {
+    // SAFETY: caller guarantees `V`'s target features are active.
+    if let Some(rel_nl) = unsafe { V::find_byte(b'\n', rest) } {
         // SAFETY: `state.copy_start <= state.line_start <= event_pos < chunk.len()`.
         unsafe {
             emit_comment_line::<M>(
@@ -2160,11 +3027,12 @@ pub(crate) unsafe fn finish_comment_in_tail<M: Mode>(
 /// Processes the `< V::LANES` tail bytes (and small chunks) with the same coalescing invariants.
 ///
 /// # Safety
-/// `state.copy_start <= state.line_start <= scan <= chunk.len()` and `*state.out_ptr` has
-/// sufficient reserved capacity.
+/// `state.copy_start <= state.line_start <= scan <= chunk.len()`, `*state.out_ptr` has
+/// sufficient reserved capacity, and caller must be executing under the target features
+/// required by `V`.
 #[inline(always)]
 #[allow(clippy::inline_always)]
-unsafe fn process_tail<M: Mode, D: DelimMatcher>(
+unsafe fn process_tail<V: SimdBlock, M: Mode, D: DelimMatcher>(
     delim: D,
     chunk: &[u8],
     is_eof: bool,
@@ -2177,7 +3045,8 @@ unsafe fn process_tail<M: Mode, D: DelimMatcher>(
     while scan < len {
         // SAFETY: `scan < len`.
         let sub = unsafe { chunk.get_unchecked(scan..) };
-        let Some((idx, matched)) = memchr2_simd(b'\n', b0, sub) else {
+        // SAFETY: caller guarantees `V`'s target features are active.
+        let Some((idx, matched)) = (unsafe { V::find_byte2(b'\n', b0, sub) }) else {
             break;
         };
         let pos = scan + idx;
@@ -2192,7 +3061,7 @@ unsafe fn process_tail<M: Mode, D: DelimMatcher>(
                 MatchStatus::Match => {
                     // SAFETY: `pos + delim.len() <= len` when `Match`.
                     let Some(next_line) = (unsafe {
-                        finish_comment_in_tail::<M>(chunk, pos + delim.len(), pos, is_eof, state)
+                        finish_comment_in_tail::<V, M>(chunk, pos + delim.len(), pos, is_eof, state)
                     }) else {
                         return if is_eof { len } else { state.line_start };
                     };
@@ -2522,6 +3391,34 @@ fn is_blank_slow(slice: &[u8]) -> bool {
         .all(|&b| matches!(b, b' ' | b'\t' | b'\r' | b'\n' | 0x0c))
 }
 
+/// Feeds `input` through `process` in fixed-size `chunk_size` slices, carrying over
+/// unconsumed bytes, and returns the produced output.
+#[cfg(test)]
+pub(crate) fn run_chunked_chunks(
+    input: &[u8],
+    chunk_size: usize,
+    mut process: impl FnMut(&[u8], bool, &mut Vec<u8>) -> usize,
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut buf = Vec::new();
+    let mut pos = 0;
+    while pos < input.len() {
+        let end = (pos + chunk_size).min(input.len());
+        buf.extend_from_slice(&input[pos..end]);
+        pos = end;
+        let is_eof = pos == input.len();
+        let consumed = process(&buf, is_eof, &mut out);
+        buf.drain(..consumed);
+    }
+    if buf.is_empty() {
+        let _ = process(&[], true, &mut out);
+    } else {
+        let consumed = process(&buf, true, &mut out);
+        assert_eq!(consumed, buf.len());
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2672,6 +3569,215 @@ mod tests {
         let consumed = stripper.process_chunk(input, true, &mut out);
         assert_eq!(consumed, input.len());
         assert_eq!(out, input);
+    }
+
+    fn run_chunked_line(
+        input: &[u8],
+        delim: &[u8],
+        mode: EmptyLineMode,
+        chunk_size: usize,
+    ) -> Vec<u8> {
+        let mut stripper = CommentStripper::new(delim, mode);
+        run_chunked_chunks(input, chunk_size, |chunk, is_eof, out| {
+            stripper.process_chunk(chunk, is_eof, out)
+        })
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn test_fused_clean_keep_line_only_boundaries_and_events() {
+        // Clean two-byte-delimiter input (single '/' bytes only) with no trailing newline.
+        let mut two_clean = Vec::new();
+        for _ in 0..9 {
+            two_clean.extend_from_slice(b"let value = a / b + 1;\n");
+        }
+        two_clean.extend_from_slice(b"tail = 42");
+        let expected = reference_strip(&two_clean, b"//", EmptyLineMode::Keep);
+        for cs in [7, 17, 63, 64, 65, two_clean.len()] {
+            assert_eq!(
+                run_chunked_line(&two_clean, b"//", EmptyLineMode::Keep, cs),
+                expected,
+                "two-byte clean cs={cs}"
+            );
+        }
+
+        // Single-byte delimiter across multiple 4-block SIMD groups: clean non-EOF
+        // consumption, EOF newline append, and CR event fallback.
+        let mut single_clean = Vec::new();
+        for _ in 0..40 {
+            single_clean.extend_from_slice(b"let single_value = 10;\n");
+        }
+        single_clean.extend_from_slice(b"tail = 1");
+        let expected_single = reference_strip(&single_clean, b"#", EmptyLineMode::Keep);
+        for cs in [7, 17, 63, 64, 65, 127, 128, single_clean.len()] {
+            assert_eq!(
+                run_chunked_line(&single_clean, b"#", EmptyLineMode::Keep, cs),
+                expected_single,
+                "single-byte multi-group cs={cs}"
+            );
+        }
+        let mut stripper = CommentStripper::new(b"#", EmptyLineMode::Keep);
+        let mut out = Vec::new();
+        let last_nl = single_clean.iter().rposition(|&b| b == b'\n').unwrap();
+        assert_eq!(
+            stripper.process_chunk(&single_clean, false, &mut out),
+            last_nl + 1
+        );
+        assert_eq!(out, &single_clean[..=last_nl]);
+
+        let mut single_cr = Vec::new();
+        for _ in 0..12 {
+            single_cr.extend_from_slice(b"clean line without comment\n");
+        }
+        single_cr.extend_from_slice(b"cr\rhere\n");
+        let expected_cr_single = reference_strip(&single_cr, b"#", EmptyLineMode::Keep);
+        for cs in [63, 64, 65, single_cr.len()] {
+            assert_eq!(
+                run_chunked_line(&single_cr, b"#", EmptyLineMode::Keep, cs),
+                expected_cr_single,
+                "single-byte cr cs={cs}"
+            );
+        }
+
+        // Non-EOF clean chunk consumes through its last newline, leaving the partial tail.
+        let mut stripper = CommentStripper::new(b"<!--", EmptyLineMode::Keep);
+        let mut out = Vec::new();
+        let last_nl = two_clean.iter().rposition(|&b| b == b'\n').unwrap();
+        assert_eq!(
+            stripper.process_chunk(&two_clean, false, &mut out),
+            last_nl + 1
+        );
+        assert_eq!(out, &two_clean[..=last_nl]);
+
+        // Clean no-newline chunk returns 0 when !is_eof and appends newline at EOF.
+        let no_nl = vec![b'a'; 130];
+        let mut stripper = CommentStripper::new(b"<!--", EmptyLineMode::Keep);
+        let mut out = Vec::new();
+        assert_eq!(stripper.process_chunk(&no_nl, false, &mut out), 0);
+        assert_eq!(out.len(), 0);
+        assert_eq!(stripper.process_chunk(&no_nl, true, &mut out), no_nl.len());
+        assert_eq!(out.len(), no_nl.len() + 1);
+        assert_eq!(out.last(), Some(&b'\n'));
+
+        // Near-miss prefixes spanning a 64-byte SIMD block boundary are not delimiter events.
+        let mut multi_clean = vec![b'a'; 63];
+        multi_clean.extend_from_slice(b"<!-not-a-delimiter\n");
+        multi_clean.extend_from_slice(b"code <! < - !-- <!-\n");
+        multi_clean.extend_from_slice(&[b'b'; 70]);
+        multi_clean.extend_from_slice(b"<!-");
+        let expected = reference_strip(&multi_clean, b"<!--", EmptyLineMode::Keep);
+        for cs in [7, 17, 31, 63, 64, 65, multi_clean.len()] {
+            assert_eq!(
+                run_chunked_line(&multi_clean, b"<!--", EmptyLineMode::Keep, cs),
+                expected,
+                "multi-byte clean cs={cs}"
+            );
+        }
+
+        // Actual multi-byte delimiter starting at lane 63 spans a SIMD block boundary and is
+        // stripped through the general path, including when split across chunk boundaries.
+        let mut multi_hit = vec![b'k'; 63];
+        multi_hit.extend_from_slice(b"<!-- hidden comment\n");
+        multi_hit.extend_from_slice(b"keep = 1;\n");
+        let expected = reference_strip(&multi_hit, b"<!--", EmptyLineMode::Keep);
+        for cs in [7, 17, 63, 64, 65, multi_hit.len()] {
+            assert_eq!(
+                run_chunked_line(&multi_hit, b"<!--", EmptyLineMode::Keep, cs),
+                expected,
+                "multi-byte hit cs={cs}"
+            );
+        }
+
+        // CR anywhere must bail out of the clean fast path (including at a block boundary).
+        let mut cr_input = vec![b'x'; 63];
+        cr_input.extend_from_slice(b"\r\nbeta\rgamma\nline3\n");
+        let expected = reference_strip(&cr_input, b"#", EmptyLineMode::Keep);
+        for cs in [7, 17, 63, 64, 65, cr_input.len()] {
+            assert_eq!(
+                run_chunked_line(&cr_input, b"#", EmptyLineMode::Keep, cs),
+                expected,
+                "cr input cs={cs}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_fused_clean_keep_portable_backend_direct() {
+        // Exercise the 16-lane portable backend directly so non-runtime-selected backends
+        // are covered for block-boundary delimiter matching and clean output.
+        let mut clean = vec![b'a'; 63];
+        clean.extend_from_slice(b"<!-near-miss\n");
+        clean.extend_from_slice(&[b'b'; 70]);
+        clean.extend_from_slice(b"end");
+        let filter = CleanKeepFilter::line_only(DelimiterSearcher::new(b"<!--"));
+
+        let mut out = vec![0u8; clean.len() + 64];
+        let mut out_ptr = out.as_mut_ptr();
+        let consumed =
+            unsafe { try_process_clean_keep_simd::<u8x16>(filter, &clean, true, &mut out_ptr) };
+        assert_eq!(consumed, Some(clean.len()));
+        let written = unsafe { out_ptr.offset_from_unsigned(out.as_ptr()) };
+        out.truncate(written);
+        assert_eq!(out, reference_strip(&clean, b"<!--", EmptyLineMode::Keep));
+
+        // Single-delimiter clean chunk exercises the vector-OR four-block test, and CR
+        // anywhere in a group bails without writing.
+        let single_clean = vec![b'a'; 300];
+        let single_filter = CleanKeepFilter::line_only(DelimiterSearcher::new(b"#"));
+        let mut single_out = vec![0u8; single_clean.len() + 64];
+        let mut single_ptr = single_out.as_mut_ptr();
+        let consumed = unsafe {
+            try_process_clean_keep_simd::<u8x16>(
+                single_filter,
+                &single_clean,
+                true,
+                &mut single_ptr,
+            )
+        };
+        assert_eq!(consumed, Some(single_clean.len()));
+        let written = unsafe { single_ptr.offset_from_unsigned(single_out.as_ptr()) };
+        single_out.truncate(written);
+        assert_eq!(
+            single_out,
+            reference_strip(&single_clean, b"#", EmptyLineMode::Keep)
+        );
+
+        // Event inside the first unrolled four-block group must bail without writing.
+        let mut single_cr = vec![b'a'; 130];
+        single_cr.push(b'\r');
+        single_cr.extend_from_slice(&[b'b'; 140]);
+        let mut cr_out = vec![0u8; single_cr.len() + 64];
+        let mut cr_ptr = cr_out.as_mut_ptr();
+        let base = cr_ptr;
+        let consumed = unsafe {
+            try_process_clean_keep_simd::<u8x16>(single_filter, &single_cr, true, &mut cr_ptr)
+        };
+        assert_eq!(consumed, None);
+        assert_eq!(cr_ptr, base);
+
+        let mut single_delim = vec![b'a'; 130];
+        single_delim.push(b'#');
+        single_delim.extend_from_slice(&[b'b'; 140]);
+        let mut dil_out = vec![0u8; single_delim.len() + 64];
+        let mut dil_ptr = dil_out.as_mut_ptr();
+        let base = dil_ptr;
+        let consumed = unsafe {
+            try_process_clean_keep_simd::<u8x16>(single_filter, &single_delim, true, &mut dil_ptr)
+        };
+        assert_eq!(consumed, None);
+        assert_eq!(dil_ptr, base);
+
+        // Actual delimiter crossing the 16-lane block boundary bails without writing.
+        let mut hit = vec![b'k'; 63];
+        hit.extend_from_slice(b"<!-- comment\n");
+        let filter_hit = CleanKeepFilter::line_only(DelimiterSearcher::new(b"<!--"));
+        let mut out_hit = vec![0u8; hit.len() + 64];
+        let mut out_ptr = out_hit.as_mut_ptr();
+        let base = out_ptr;
+        let consumed =
+            unsafe { try_process_clean_keep_simd::<u8x16>(filter_hit, &hit, true, &mut out_ptr) };
+        assert_eq!(consumed, None);
+        assert_eq!(out_ptr, base);
     }
 
     #[test]
