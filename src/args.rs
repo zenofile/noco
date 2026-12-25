@@ -14,15 +14,18 @@ USAGE:
     noco [OPTIONS] [DELIMITER]
 
 ARGS:
-    <DELIMITER>                  Line-comment string to strip (default: '#' unless -b is set).
-                                 Can be single or multi-character (e.g. '#', '//', '--').
+    <DELIMITER>                  Line-comment string to strip (default: '#' unless -b or
+                                 --keep-comments is set). Can be single or multi-character
+                                 (e.g. '#', '//', '--').
 
 OPTIONS:
-    -c, --comment <DELIMITER>    Set line-comment delimiter (default: '#' unless -b is set)
+    -c, --comment <DELIMITER>    Set line-comment delimiter (default: '#' unless -b or
+                                 --keep-comments is set)
     -b, --block <OPEN> <CLOSE>   Strip multi-line block comments from <OPEN> through <CLOSE>.
                                  Disables the default '#' line comment unless -c or <DELIMITER>
                                  is also specified.
         --nested                 Allow nested block comments (requires -b/--block, OPEN != CLOSE)
+        --keep-comments          Keep all comments intact and only process blank lines
     -r, --remove-empty           Remove empty/blank lines (default)
     -k, --keep-empty             Keep empty/blank lines (preserves line count)
     -s, --squeeze-empty          Collapse multiple consecutive blank lines into one
@@ -50,13 +53,22 @@ pub struct BlockComment {
 /// Parsed CLI configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
-    /// Line-comment delimiter (`Some(b"#")` by default when `block` is `None`;
-    /// `None` when `-b`/`--block` is given without `-c` or a positional delimiter).
+    /// Line-comment delimiter (`Some(b"#")` by default when `block` is `None` and
+    /// `--keep-comments` is not set; `None` when `-b`/`--block` is given without `-c`
+    /// or a positional delimiter, or when `--keep-comments` is set).
     pub delimiter: Option<Vec<u8>>,
     /// Optional multi-line block comment configuration (`-b`/`--block <OPEN> <CLOSE>`).
     pub block: Option<BlockComment>,
     /// Empty line handling mode.
     pub empty_mode: EmptyLineMode,
+}
+
+impl Config {
+    /// Returns `true` if comment stripping is disabled (`--keep-comments`).
+    #[must_use]
+    pub const fn keeps_comments(&self) -> bool {
+        self.delimiter.is_none() && self.block.is_none()
+    }
 }
 
 impl Default for Config {
@@ -79,6 +91,7 @@ pub enum ParseError {
     UnexpectedArgument(String),
     EmptyDelimiter,
     InvalidDelimiter(String),
+    ConflictingOptions(String),
     NonUtf8Argument,
 }
 
@@ -94,6 +107,7 @@ impl std::fmt::Display for ParseError {
             Self::UnexpectedArgument(arg) => write!(f, "unexpected argument '{arg}'"),
             Self::EmptyDelimiter => write!(f, "comment delimiter cannot be empty"),
             Self::InvalidDelimiter(msg) => write!(f, "invalid delimiter: {msg}"),
+            Self::ConflictingOptions(msg) => write!(f, "{msg}"),
             Self::NonUtf8Argument => write!(f, "non-utf8 argument provided"),
         }
     }
@@ -142,6 +156,7 @@ where
     let mut delim_explicit = false;
     let mut block_pair: Option<(Vec<u8>, Vec<u8>)> = None;
     let mut nested = false;
+    let mut keep_comments = false;
     let mut empty_mode = EmptyLineMode::Remove;
     let mut iter = args.into_iter();
 
@@ -187,6 +202,7 @@ where
                 block_pair = Some((open, close));
             }
             "--nested" => nested = true,
+            "--keep-comments" => keep_comments = true,
             "--" => {
                 // End of options; remaining argument is positional delimiter.
                 if let Some(val) = iter.next() {
@@ -218,11 +234,11 @@ where
         }
     }
 
-    if block_pair.is_none() && !delim_explicit {
+    if !keep_comments && block_pair.is_none() && !delim_explicit {
         delimiter = Some(b"#".to_vec());
     }
 
-    validate_config(delimiter, block_pair, nested, empty_mode)
+    validate_config(delimiter, block_pair, nested, keep_comments, empty_mode)
 }
 
 #[cfg(unix)]
@@ -269,8 +285,27 @@ fn validate_config(
     delimiter: Option<Vec<u8>>,
     block_pair: Option<(Vec<u8>, Vec<u8>)>,
     nested: bool,
+    keep_comments: bool,
     empty_mode: EmptyLineMode,
 ) -> Result<Config, ParseError> {
+    if keep_comments {
+        if delimiter.is_some() {
+            return Err(ParseError::ConflictingOptions(
+                "--keep-comments cannot be used with a line-comment delimiter".to_string(),
+            ));
+        }
+        if block_pair.is_some() {
+            return Err(ParseError::ConflictingOptions(
+                "--keep-comments cannot be used with -b/--block".to_string(),
+            ));
+        }
+        if nested {
+            return Err(ParseError::ConflictingOptions(
+                "--keep-comments cannot be used with --nested".to_string(),
+            ));
+        }
+    }
+
     if let Some(ref delim) = delimiter {
         if delim.is_empty() {
             return Err(ParseError::EmptyDelimiter);
@@ -678,5 +713,81 @@ mod tests {
             ]),
             Err(ParseError::InvalidDelimiter(_))
         ));
+    }
+
+    #[test]
+    fn test_keep_comments_flag_and_modes() {
+        let cfg = parse_args_from(vec![OsString::from("--keep-comments")]);
+        assert_eq!(cfg.delimiter, None);
+        assert_eq!(cfg.block, None);
+        assert_eq!(cfg.empty_mode, EmptyLineMode::Remove);
+        assert!(cfg.keeps_comments());
+
+        let cfg_squeeze = parse_args_from(vec![
+            OsString::from("--keep-comments"),
+            OsString::from("-s"),
+        ]);
+        assert!(cfg_squeeze.keeps_comments());
+        assert_eq!(cfg_squeeze.empty_mode, EmptyLineMode::Squeeze);
+
+        let cfg_remove = parse_args_from(vec![
+            OsString::from("-r"),
+            OsString::from("--keep-comments"),
+        ]);
+        assert!(cfg_remove.keeps_comments());
+        assert_eq!(cfg_remove.empty_mode, EmptyLineMode::Remove);
+
+        let cfg_keep = parse_args_from(vec![
+            OsString::from("--keep-comments"),
+            OsString::from("-k"),
+        ]);
+        assert!(cfg_keep.keeps_comments());
+        assert_eq!(cfg_keep.empty_mode, EmptyLineMode::Keep);
+    }
+
+    #[test]
+    fn test_keep_comments_conflicts() {
+        for args in [
+            vec![
+                OsString::from("--keep-comments"),
+                OsString::from("-c"),
+                OsString::from("//"),
+            ],
+            vec![OsString::from("--keep-comments"), OsString::from("-c=")],
+            vec![OsString::from("--keep-comments"), OsString::from("//")],
+            vec![
+                OsString::from("--keep-comments"),
+                OsString::from("--"),
+                OsString::from("//"),
+            ],
+            vec![
+                OsString::from("--keep-comments"),
+                OsString::from("-b"),
+                OsString::from("/*"),
+                OsString::from("*/"),
+            ],
+            vec![
+                OsString::from("--keep-comments"),
+                OsString::from("--nested"),
+            ],
+        ] {
+            assert!(
+                matches!(
+                    try_parse_args_from(args.clone()),
+                    Err(ParseError::ConflictingOptions(_))
+                ),
+                "expected ConflictingOptions for {args:?}"
+            );
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            let raw = OsString::from_vec(b"\xFF\xFE".to_vec());
+            assert!(matches!(
+                try_parse_args_from([OsString::from("--keep-comments"), raw]),
+                Err(ParseError::ConflictingOptions(_))
+            ));
+        }
     }
 }

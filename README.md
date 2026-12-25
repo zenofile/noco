@@ -50,9 +50,10 @@ noco [OPTIONS] [DELIMITER]
 
 | Flag | Long Flag | Description | Default |
 |:---|:---|:---|:---:|
-| `-c <DELIM>` | `--comment <DELIM>` | Set line-comment delimiter (can also be passed as positional argument) | `#` (unless `-b` is set) |
+| `-c <DELIM>` | `--comment <DELIM>` | Set line-comment delimiter (can also be passed as positional argument) | `#` (unless `-b` or `--keep-comments` is set) |
 | `-b <OPEN> <CLOSE>` | `--block <OPEN> <CLOSE>` | Strip multi-line block comments from `<OPEN>` through `<CLOSE>` (disables default `#` unless `-c` is also set) | Disabled |
 | | `--nested` | Allow nested block comments (requires `-b`/`--block`, `OPEN != CLOSE`) | Disabled |
+| | `--keep-comments` | Keep all comments intact and only process blank lines | Disabled |
 | `-k` | `--keep-empty` | Keep empty and blank lines intact | Disabled |
 | `-s` | `--squeeze-empty` | Squeeze consecutive empty lines into a single blank line | Disabled |
 | `-r` | `--remove-empty` | Remove blank lines (default behavior) | Enabled |
@@ -106,6 +107,15 @@ noco -c '//' -b '/*' '*/' --nested < lib.rs > clean.rs
 
 # HTML / XML block comments (dash-prefixed delimiters work directly)
 noco -b '<!--' '-->' < index.html > clean.html
+```
+
+### 7. Squeeze or remove blank lines without stripping comments
+```bash
+# Collapse consecutive blank lines in Markdown (preserves `#` headings)
+noco --keep-comments -s < README.md > clean.md
+
+# Remove all blank lines without stripping comments
+noco --keep-comments < notes.txt > compact.txt
 ```
 
 ---

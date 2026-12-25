@@ -136,6 +136,7 @@ impl<'a> DelimiterSearcher<'a> {
 }
 
 enum StripperMode<'a> {
+    NoComments,
     LineOnly(DelimiterSearcher<'a>),
     Block(BlockStripper<'a>),
 }
@@ -168,6 +169,16 @@ impl<'a> CommentStripper<'a> {
         }
     }
 
+    /// Create a new streaming stripper that keeps all comments and only processes blank lines.
+    #[must_use]
+    pub const fn keep_comments(empty_mode: EmptyLineMode) -> Self {
+        Self {
+            mode: StripperMode::NoComments,
+            empty_mode,
+            consecutive_empty: false,
+        }
+    }
+
     /// Create a new streaming comment stripper with multi-line block comment support
     /// and an optional line-comment delimiter.
     ///
@@ -191,7 +202,7 @@ impl<'a> CommentStripper<'a> {
     #[must_use]
     pub const fn in_block_comment(&self) -> bool {
         match &self.mode {
-            StripperMode::LineOnly(_) => false,
+            StripperMode::NoComments | StripperMode::LineOnly(_) => false,
             StripperMode::Block(blk) => blk.in_block_comment(),
         }
     }
@@ -200,7 +211,7 @@ impl<'a> CommentStripper<'a> {
     #[must_use]
     pub const fn block_open_first_byte(&self) -> Option<u8> {
         match &self.mode {
-            StripperMode::LineOnly(_) => None,
+            StripperMode::NoComments | StripperMode::LineOnly(_) => None,
             StripperMode::Block(blk) => Some(blk.open_first_byte()),
         }
     }
@@ -209,6 +220,7 @@ impl<'a> CommentStripper<'a> {
     #[must_use]
     pub const fn line_delimiter_first_byte(&self) -> Option<u8> {
         match &self.mode {
+            StripperMode::NoComments => None,
             StripperMode::LineOnly(searcher) => Some(searcher.first_byte()),
             StripperMode::Block(blk) => blk.line_delimiter_first_byte(),
         }
@@ -218,7 +230,7 @@ impl<'a> CommentStripper<'a> {
     #[must_use]
     pub fn ends_with_block_open_prefix(&self, buf: &[u8]) -> bool {
         match &self.mode {
-            StripperMode::LineOnly(_) => false,
+            StripperMode::NoComments | StripperMode::LineOnly(_) => false,
             StripperMode::Block(blk) => blk.ends_with_open_prefix(buf),
         }
     }
@@ -235,7 +247,8 @@ impl<'a> CommentStripper<'a> {
     #[inline]
     pub fn process_chunk(&mut self, chunk: &[u8], is_eof: bool, out: &mut Vec<u8>) -> usize {
         let searcher = match &mut self.mode {
-            StripperMode::LineOnly(searcher) => *searcher,
+            StripperMode::NoComments => None,
+            StripperMode::LineOnly(searcher) => Some(*searcher),
             StripperMode::Block(blk) => {
                 return blk.process_chunk(
                     chunk,
@@ -266,11 +279,24 @@ impl<'a> CommentStripper<'a> {
         // line-comment delimiter. On the first non-newline event the scanner bails out
         // without writing so the general path handles the chunk unchanged.
         if self.empty_mode == EmptyLineMode::Keep {
-            let filter = CleanKeepFilter::line_only(searcher);
-            // SAFETY: out_ptr has reserved capacity for chunk.len() + 64 bytes.
-            if let Some(consumed) =
-                unsafe { try_process_clean_keep_chunk(filter, chunk, is_eof, &mut out_ptr) }
-            {
+            let clean_consumed = match searcher {
+                Some(searcher) => {
+                    let filter = CleanKeepFilter::line_only(searcher);
+                    // SAFETY: out_ptr has reserved capacity for chunk.len() + 64 bytes.
+                    unsafe { try_process_clean_keep_chunk(filter, chunk, is_eof, &mut out_ptr) }
+                }
+                None if memchr_simd(b'\r', chunk).is_none() => {
+                    let last_nl = if is_eof {
+                        None
+                    } else {
+                        memrchr_simd(b'\n', chunk)
+                    };
+                    // SAFETY: out_ptr has reserved capacity for chunk.len() + 64 bytes and chunk is non-empty.
+                    Some(unsafe { process_keep_clean_chunk(chunk, is_eof, last_nl, &mut out_ptr) })
+                }
+                None => None,
+            };
+            if let Some(consumed) = clean_consumed {
                 // SAFETY: All bytes up to out_ptr are initialized.
                 unsafe {
                     out.set_len(out_ptr.offset_from_unsigned(out_base));
@@ -281,14 +307,23 @@ impl<'a> CommentStripper<'a> {
 
         // SAFETY: out_ptr has reserved capacity for at least chunk.len() + 64 bytes.
         let consumed = unsafe {
-            dispatch_by_mode(
-                searcher,
-                self.empty_mode,
-                &mut self.consecutive_empty,
-                chunk,
-                is_eof,
-                &mut out_ptr,
-            )
+            match searcher {
+                Some(searcher) => dispatch_by_mode(
+                    searcher,
+                    self.empty_mode,
+                    &mut self.consecutive_empty,
+                    chunk,
+                    is_eof,
+                    &mut out_ptr,
+                ),
+                None => dispatch_no_comments(
+                    self.empty_mode,
+                    &mut self.consecutive_empty,
+                    chunk,
+                    is_eof,
+                    &mut out_ptr,
+                ),
+            }
         };
 
         if unlikely(is_eof) {
@@ -881,6 +916,31 @@ unsafe fn try_process_clean_keep_avx2(
 ) -> Option<usize> {
     // SAFETY: caller guarantees capacity.
     unsafe { try_process_clean_keep_simd::<Avx2Block>(filter, chunk, is_eof, out_ptr) }
+}
+
+/// # Safety
+/// `*out_ptr` must have reserved capacity for at least `chunk.len() + 64` bytes.
+#[inline(always)]
+#[allow(clippy::inline_always)]
+unsafe fn dispatch_no_comments(
+    empty_mode: EmptyLineMode,
+    ce: &mut bool,
+    chunk: &[u8],
+    is_eof: bool,
+    out_ptr: &mut *mut u8,
+) -> usize {
+    // SAFETY: caller guarantees `*out_ptr` capacity.
+    unsafe {
+        match empty_mode {
+            EmptyLineMode::Remove => {
+                dispatch_process::<Remove, _>(NoDelim, ce, chunk, is_eof, out_ptr)
+            }
+            EmptyLineMode::Keep => dispatch_process::<Keep, _>(NoDelim, ce, chunk, is_eof, out_ptr),
+            EmptyLineMode::Squeeze => {
+                dispatch_process::<Squeeze, _>(NoDelim, ce, chunk, is_eof, out_ptr)
+            }
+        }
+    }
 }
 
 /// # Safety
@@ -1904,6 +1964,7 @@ pub(crate) fn verify_searcher(
 trait DelimMatcher: Copy {
     type Prepared<V: SimdBlock>: Copy;
     const EXACT: bool;
+    const IS_NONE: bool = false;
 
     fn prepare<V: SimdBlock>(self) -> Self::Prepared<V>;
     fn first_byte(self) -> u8;
@@ -1921,6 +1982,49 @@ trait DelimMatcher: Copy {
 
     /// Verify a candidate match at `pos` where `chunk[pos] == self.first_byte()`.
     fn verify(self, chunk: &[u8], pos: usize, is_eof: bool) -> MatchStatus;
+}
+
+#[derive(Clone, Copy)]
+struct NoDelim;
+
+impl DelimMatcher for NoDelim {
+    type Prepared<V: SimdBlock> = ();
+    const EXACT: bool = true;
+    const IS_NONE: bool = true;
+
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    fn prepare<V: SimdBlock>(self) {}
+
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    fn first_byte(self) -> u8 {
+        0
+    }
+
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    fn len(self) -> usize {
+        0
+    }
+
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    unsafe fn match_block<V: SimdBlock>(
+        self,
+        _prepared: (),
+        _v: V,
+        _chunk: &[u8],
+        _block_start: usize,
+    ) -> u64 {
+        0
+    }
+
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    fn verify(self, _chunk: &[u8], _pos: usize, _is_eof: bool) -> MatchStatus {
+        MatchStatus::NoMatch
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -2404,7 +2508,7 @@ unsafe fn process_general_block<V: SimdBlock, M: Mode, D: DelimMatcher>(
         let bit = combined.trailing_zeros() as usize;
         let event_pos = block_start + bit;
 
-        if (nl_mask >> bit) & 1 != 0 {
+        if D::IS_NONE || ((nl_mask >> bit) & 1 != 0) {
             // SAFETY: `block_start + bit < len` and output capacity guaranteed.
             combined = unsafe {
                 handle_general_newline::<V, M>(
@@ -3040,42 +3144,65 @@ unsafe fn process_tail<V: SimdBlock, M: Mode, D: DelimMatcher>(
     state: &mut ScanState<'_>,
 ) -> usize {
     let len = chunk.len();
-    let b0 = delim.first_byte();
 
-    while scan < len {
-        // SAFETY: `scan < len`.
-        let sub = unsafe { chunk.get_unchecked(scan..) };
-        // SAFETY: caller guarantees `V`'s target features are active.
-        let Some((idx, matched)) = (unsafe { V::find_byte2(b'\n', b0, sub) }) else {
-            break;
-        };
-        let pos = scan + idx;
-        if matched == b'\n' {
+    if D::IS_NONE {
+        while scan < len {
+            // SAFETY: `scan < len`.
+            let sub = unsafe { chunk.get_unchecked(scan..) };
+            // SAFETY: caller guarantees `V`'s target features are active.
+            let Some(idx) = (unsafe { V::find_byte(b'\n', sub) }) else {
+                break;
+            };
+            let pos = scan + idx;
             // SAFETY: `pos < len` and output capacity guaranteed.
             unsafe {
                 handle_tail_newline::<M>(chunk, pos, state);
             }
             scan = state.line_start;
-        } else {
-            match delim.verify(chunk, pos, is_eof) {
-                MatchStatus::Match => {
-                    // SAFETY: `pos + delim.len() <= len` when `Match`.
-                    let Some(next_line) = (unsafe {
-                        finish_comment_in_tail::<V, M>(chunk, pos + delim.len(), pos, is_eof, state)
-                    }) else {
-                        return if is_eof { len } else { state.line_start };
-                    };
-                    scan = next_line;
+        }
+    } else {
+        let b0 = delim.first_byte();
+        while scan < len {
+            // SAFETY: `scan < len`.
+            let sub = unsafe { chunk.get_unchecked(scan..) };
+            // SAFETY: caller guarantees `V`'s target features are active.
+            let Some((idx, matched)) = (unsafe { V::find_byte2(b'\n', b0, sub) }) else {
+                break;
+            };
+            let pos = scan + idx;
+            if matched == b'\n' {
+                // SAFETY: `pos < len` and output capacity guaranteed.
+                unsafe {
+                    handle_tail_newline::<M>(chunk, pos, state);
                 }
-                MatchStatus::NoMatch => {
-                    scan = pos + 1;
-                }
-                MatchStatus::Incomplete => {
-                    // SAFETY: `state.copy_start <= state.line_start <= len`.
-                    unsafe {
-                        flush_range(chunk, state.copy_start, state.line_start, state.out_ptr);
+                scan = state.line_start;
+            } else {
+                match delim.verify(chunk, pos, is_eof) {
+                    MatchStatus::Match => {
+                        // SAFETY: `pos + delim.len() <= len` when `Match`.
+                        let Some(next_line) = (unsafe {
+                            finish_comment_in_tail::<V, M>(
+                                chunk,
+                                pos + delim.len(),
+                                pos,
+                                is_eof,
+                                state,
+                            )
+                        }) else {
+                            return if is_eof { len } else { state.line_start };
+                        };
+                        scan = next_line;
                     }
-                    return state.line_start;
+                    MatchStatus::NoMatch => {
+                        scan = pos + 1;
+                    }
+                    MatchStatus::Incomplete => {
+                        // SAFETY: `state.copy_start <= state.line_start <= len`.
+                        unsafe {
+                            flush_range(chunk, state.copy_start, state.line_start, state.out_ptr);
+                        }
+                        return state.line_start;
+                    }
                 }
             }
         }
@@ -4140,6 +4267,121 @@ mod tests {
             let consumed = stripper.process_chunk(&input, true, &mut out);
             assert_eq!(consumed, input.len());
             assert_eq!(out, expected, "mode={mode:?}");
+        }
+    }
+
+    fn reference_keep_comments(input: &[u8], mode: EmptyLineMode) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut consecutive_empty = false;
+        let mut pos = 0;
+
+        while pos < input.len() {
+            let nl = input[pos..]
+                .iter()
+                .position(|&b| b == b'\n')
+                .map_or(input.len(), |i| pos + i);
+            let mut line = &input[pos..nl];
+            pos = if nl < input.len() {
+                nl + 1
+            } else {
+                input.len()
+            };
+
+            if let Some(stripped) = line.strip_suffix(b"\r") {
+                line = stripped;
+            }
+
+            match mode {
+                EmptyLineMode::Keep => {
+                    out.extend_from_slice(line);
+                    out.push(b'\n');
+                }
+                EmptyLineMode::Remove => {
+                    if !is_blank(line) {
+                        out.extend_from_slice(line);
+                        out.push(b'\n');
+                    }
+                }
+                EmptyLineMode::Squeeze => {
+                    if !is_blank(line) {
+                        consecutive_empty = false;
+                        out.extend_from_slice(line);
+                        out.push(b'\n');
+                    } else if !consecutive_empty {
+                        consecutive_empty = true;
+                        out.push(b'\n');
+                    }
+                }
+            }
+        }
+
+        out
+    }
+
+    #[test]
+    fn test_keep_comments_oracle_and_streaming() {
+        let mut multi_block = Vec::new();
+        multi_block.extend_from_slice(b"# Heading 1\n\n\n   \t\x0c\n");
+        multi_block.extend_from_slice(b"// keep slash comment\r\n\r\n\r\n");
+        multi_block.extend_from_slice(b"/* keep block */ -- keep sql\n");
+        multi_block.extend_from_slice(b"\x01\n\0\na\0b\n");
+        // >256 bytes of mixed blank runs and long lines to exercise SIMD compaction & clean-block paths
+        multi_block.extend(std::iter::repeat_n(b'a', 140));
+        multi_block.extend_from_slice(b"\n\n\n\n\n\n\n\n\n\n");
+        multi_block.extend(std::iter::repeat_n(b' ', 100));
+        multi_block.extend_from_slice(b"\n");
+        multi_block.extend_from_slice(b"tail without newline\r");
+
+        let cases: &[&[u8]] = &[
+            b"",
+            b"\n",
+            b"\n\n\n",
+            b"   \t\x0c\n\n",
+            b"\x01\n\0\na\0b\n",
+            b"# keep\n// keep\n/* keep */\n-- keep\n",
+            b"line 1\r\n\r\n\r\nline 2\r\n",
+            b"lone cr at eof\r",
+            b"no newline at eof",
+            &multi_block,
+        ];
+
+        for &input in cases {
+            for mode in [
+                EmptyLineMode::Remove,
+                EmptyLineMode::Keep,
+                EmptyLineMode::Squeeze,
+            ] {
+                let expected = reference_keep_comments(input, mode);
+
+                // Single-chunk EOF
+                let mut stripper = CommentStripper::keep_comments(mode);
+                let mut out = Vec::new();
+                let consumed = stripper.process_chunk(input, true, &mut out);
+                assert_eq!(consumed, input.len());
+                assert_eq!(out, expected, "mode={mode:?}, len={}", input.len());
+
+                // Reuse after EOF
+                let mut out2 = Vec::new();
+                let consumed2 = stripper.process_chunk(input, true, &mut out2);
+                assert_eq!(consumed2, input.len());
+                assert_eq!(out2, expected, "reuse mode={mode:?}, len={}", input.len());
+            }
+        }
+
+        // Streaming across arbitrary chunk sizes
+        for mode in [
+            EmptyLineMode::Remove,
+            EmptyLineMode::Keep,
+            EmptyLineMode::Squeeze,
+        ] {
+            let expected = reference_keep_comments(&multi_block, mode);
+            for cs in [1, 2, 3, 7, 15, 16, 17, 31, 32, 33, 63, 64, 65, 128] {
+                let mut stripper = CommentStripper::keep_comments(mode);
+                let out = run_chunked_chunks(&multi_block, cs, |buf, eof, out| {
+                    stripper.process_chunk(buf, eof, out)
+                });
+                assert_eq!(out, expected, "stream mode={mode:?}, cs={cs}");
+            }
         }
     }
 }

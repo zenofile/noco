@@ -5,7 +5,7 @@
 #![feature(read_buf, core_io_borrowed_buf, likely_unlikely)]
 
 use noco::args::parse_args;
-use noco::engine::{BlockDelimiter, CommentStripper};
+use noco::engine::{BlockDelimiter, CommentStripper, EmptyLineMode};
 use noco::simd::{memchr_simd, memchr2_simd};
 use std::hint::{cold_path, likely, unlikely};
 use std::io::{self, BorrowedBuf, Read, Write};
@@ -125,6 +125,13 @@ mod test_hooks {
 #[allow(clippy::significant_drop_tightening)]
 fn main() -> io::Result<()> {
     let config = parse_args();
+    if config.keeps_comments() && config.empty_mode == EmptyLineMode::Keep {
+        let _ = writeln!(
+            io::stderr(),
+            "Warning: --keep-comments with --keep-empty does not strip comments or blank lines (only normalizes line endings)."
+        );
+    }
+
     let mut stripper = match config.block {
         Some(ref blk) => CommentStripper::with_block(
             config.delimiter.as_deref(),
@@ -135,10 +142,10 @@ fn main() -> io::Result<()> {
             },
             config.empty_mode,
         ),
-        None => CommentStripper::new(
-            config.delimiter.as_deref().unwrap_or(b"#"),
-            config.empty_mode,
-        ),
+        None => match config.delimiter.as_deref() {
+            Some(delim) => CommentStripper::new(delim, config.empty_mode),
+            None => CommentStripper::keep_comments(config.empty_mode),
+        },
     };
 
     let mut stdin_lock = io::stdin().lock();
@@ -710,6 +717,48 @@ mod tests {
         assert_eq!(hard_wakes, 0);
         assert!(
             process_calls <= 4,
+            "expected O(1) process_chunk calls across {READS} reads, got {process_calls}"
+        );
+    }
+
+    #[test]
+    fn test_run_stream_keep_comments_chunked_and_oversized_line() {
+        let input = b"# Heading\n\n\n// comment\n   \n/* block */\n\n\nend\n";
+        let mut reader = ChunkedReader {
+            data: input,
+            pos: 0,
+            max_read: 3,
+            interrupt_every: 2,
+            calls: 0,
+        };
+        let mut out = Vec::new();
+        let mut stripper = CommentStripper::keep_comments(EmptyLineMode::Squeeze);
+        run_stream(&mut reader, &mut out, &mut stripper).unwrap();
+        assert_eq!(out, b"# Heading\n\n// comment\n\n/* block */\n\nend\n");
+
+        // Oversized newline-free line should not trigger repeated rescans before EOF.
+        const CHUNK: usize = 4096;
+        const READS: usize = 32;
+        let long_line = vec![b'#'; CHUNK * READS];
+        let mut reader2 = ChunkedReader {
+            data: &long_line,
+            pos: 0,
+            max_read: CHUNK,
+            interrupt_every: 0,
+            calls: 0,
+        };
+        let mut out2 = Vec::new();
+        test_hooks::reset();
+        run_stream(&mut reader2, &mut out2, &mut stripper).unwrap();
+        let mut expected = long_line;
+        expected.push(b'\n');
+        assert_eq!(out2, expected);
+
+        let (process_calls, hard_wakes, line_wakes) = test_hooks::snapshot();
+        assert_eq!(line_wakes, 0);
+        assert_eq!(hard_wakes, 0);
+        assert!(
+            process_calls <= 2,
             "expected O(1) process_chunk calls across {READS} reads, got {process_calls}"
         );
     }

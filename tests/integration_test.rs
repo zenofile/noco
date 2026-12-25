@@ -576,3 +576,99 @@ fn test_block_comment_api_and_cli_pipeline() {
         assert_eq!(out.status.code(), Some(1), "args={bad_args:?}");
     }
 }
+
+#[test]
+fn test_cli_keep_comments_pipeline() {
+    let bin_path = env!("CARGO_BIN_EXE_noco");
+    let input = b"# Heading\r\n\r\n   \t\r\n// comment\n\n\n/* block */\n\n";
+
+    // 1. --keep-comments -s: squeezes blank lines, keeps all comments, no stderr warning.
+    let mut child = Command::new(bin_path)
+        .args(["--keep-comments", "-s"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("Failed to spawn noco");
+    child.stdin.as_mut().unwrap().write_all(input).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    assert!(out.stderr.is_empty());
+    assert_eq!(
+        std::str::from_utf8(&out.stdout).unwrap(),
+        "# Heading\n\n// comment\n\n/* block */\n\n"
+    );
+
+    // 2. --keep-comments (default -r): removes all blank lines, keeps all comments, no stderr warning.
+    let mut child = Command::new(bin_path)
+        .arg("--keep-comments")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("Failed to spawn noco");
+    child.stdin.as_mut().unwrap().write_all(input).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    assert!(out.stderr.is_empty());
+    assert_eq!(
+        std::str::from_utf8(&out.stdout).unwrap(),
+        "# Heading\n// comment\n/* block */\n"
+    );
+
+    // 3. --keep-comments -k: allowed with stderr warning, normalizes CRLF and trailing newline.
+    let mut child = Command::new(bin_path)
+        .args(["--keep-comments", "-k"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("Failed to spawn noco");
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(b"# Heading\r\n\r\n// comment")
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    assert_eq!(
+        std::str::from_utf8(&out.stdout).unwrap(),
+        "# Heading\n\n// comment\n"
+    );
+    let stderr = std::str::from_utf8(&out.stderr).unwrap();
+    assert!(stderr.contains("Warning:"));
+
+    // 4. --keep-comments -k -s: last empty-line flag wins, so no warning on stderr.
+    let mut child = Command::new(bin_path)
+        .args(["--keep-comments", "-k", "-s"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("Failed to spawn noco");
+    child.stdin.as_mut().unwrap().write_all(input).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    assert!(out.stderr.is_empty());
+    assert_eq!(
+        std::str::from_utf8(&out.stdout).unwrap(),
+        "# Heading\n\n// comment\n\n/* block */\n\n"
+    );
+
+    // 5. Conflicting flags exit with code 1 and descriptive stderr.
+    for bad_args in [
+        &["--keep-comments", "-c", "//"][..],
+        &["--keep-comments", "//"][..],
+        &["--keep-comments", "-b", "/*", "*/"][..],
+        &["--keep-comments", "--nested"][..],
+    ] {
+        let out = Command::new(bin_path).args(bad_args).output().unwrap();
+        assert_eq!(out.status.code(), Some(1), "args={bad_args:?}");
+        let stderr = std::str::from_utf8(&out.stderr).unwrap();
+        assert!(
+            stderr.contains("--keep-comments"),
+            "unexpected stderr for {bad_args:?}: {stderr}"
+        );
+    }
+}
