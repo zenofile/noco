@@ -1,6 +1,6 @@
 [package]
 name = "noco"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2024"
 description = "Ultra-high-performance streaming comment stripper in Rust"
 license = "MIT"

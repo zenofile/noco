@@ -7,19 +7,15 @@
 //! for non-nested, or SIMD `open | close` scanning for `--nested`) while inside a block
 //! comment with zero newline scanning in all empty-line modes.
 
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-use crate::engine::{Avx2Block, Avx512Vbmi2};
-use crate::engine::{
-    BaselineBlock, CleanKeepFilter, DelimiterSearcher, EmptyLineMode, Keep, MatchStatus, Mode,
-    Remove, ScanState, SimdBlock, Squeeze, finish_comment_in_block, finish_comment_in_tail,
-    flush_range, handle_general_newline, handle_tail_eof, handle_tail_newline,
-    match_searcher_prepared, match_shared_first_byte_pair, match_two_byte_prefix,
-    match_two_second_bytes, scan_comment_next_blocks, trim_trailing_ascii_whitespace,
-    try_process_clean_keep_chunk, try_skip_clean_block, update_open_line_non_ws, verify_searcher,
+use crate::scan::{
+    CleanKeepFilter, DelimiterSearcher, EmptyLineMode, Keep, LineCommentStep, MatchStatus, Mode,
+    Remove, ScanState, SimdBlock, Squeeze, advance_line_comment_in_block, contains_newline,
+    define_simd_block_dispatch, finish_comment_in_tail, flush_range, handle_general_newline,
+    handle_tail_eof, handle_tail_newline, match_searcher_prepared, match_shared_first_byte_pair,
+    match_two_byte_prefix, trim_trailing_ascii_whitespace, try_process_clean_keep_chunk,
+    try_skip_clean_block, update_open_line_non_ws, verify_searcher,
 };
 use core::hint::unlikely;
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-use std::simd::prelude::u8x64;
 
 /// Configuration for multi-line block comment delimiters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,10 +52,7 @@ impl<'a> BlockStripper<'a> {
             "block comment delimiter cannot be empty"
         );
         assert!(
-            !block.open.contains(&b'\n')
-                && !block.open.contains(&b'\r')
-                && !block.close.contains(&b'\n')
-                && !block.close.contains(&b'\r'),
+            !contains_newline(block.open) && !contains_newline(block.close),
             "block comment delimiter cannot contain newline characters"
         );
         assert!(
@@ -69,7 +62,7 @@ impl<'a> BlockStripper<'a> {
         let line_delim = line_delimiter.map(|delim| {
             assert!(!delim.is_empty(), "comment delimiter cannot be empty");
             assert!(
-                !delim.contains(&b'\n') && !delim.contains(&b'\r'),
+                !contains_newline(delim),
                 "comment delimiter cannot contain newline characters"
             );
             assert!(
@@ -554,10 +547,12 @@ impl BlockEventMatcher for LineTwoBlockTwo {
                 return (0, 0);
             }
             // SAFETY: caller guarantees `block_start + V::LANES <= chunk.len()`.
+            // Distinct 2-byte delimiters sharing `b0` guarantee `line.1 != open.1`, so at
+            // least one second byte differs from `b0` and needs the `+1` lookahead vector.
             return unsafe {
-                match_two_second_bytes(
+                match_shared_first_byte_pair::<V, true>(
                     self.line.0,
-                    (self.line.1, self.open.1),
+                    (Some(self.line.1), Some(self.open.1)),
                     (vl1, vo1),
                     b0_mask,
                     v,
@@ -758,7 +753,7 @@ impl BlockEventMatcher for LineAndBlockMatcher<'_> {
             }
             // SAFETY: caller guarantees `block_start + V::LANES <= chunk.len()`.
             return unsafe {
-                match_shared_first_byte_pair(
+                match_shared_first_byte_pair::<V, false>(
                     self.line.first_byte(),
                     (self.line.second_byte(), self.open.second_byte()),
                     (p_line.v1, p_open.v1),
@@ -807,143 +802,22 @@ impl BlockEventMatcher for LineAndBlockMatcher<'_> {
 // Runtime SIMD dispatch
 // ---------------------------------------------------------------------------
 
-/// # Safety
-/// `*out_ptr` must have reserved capacity for at least `stripper.pending_line.len() + chunk.len() + 64` bytes.
-#[inline(always)]
-#[allow(clippy::inline_always)]
-unsafe fn dispatch_block_process<M: Mode, B: BlockEventMatcher>(
-    matcher: B,
-    stripper: &mut BlockStripper<'_>,
-    consecutive_empty: &mut bool,
-    chunk: &[u8],
-    is_eof: bool,
-    out_ptr: &mut *mut u8,
-) -> usize {
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    {
-        if std::arch::is_x86_feature_detected!("avx512bw") {
-            // Keep mode never compacts, so the VBMI2 backend generates code identical to
-            // the AVX-512BW backend; only pay for the extra instantiation in non-Keep modes.
-            if !M::IS_KEEP && std::arch::is_x86_feature_detected!("avx512vbmi2") {
-                // SAFETY: AVX-512BW + AVX-512VBMI2 verified; caller guarantees out_ptr capacity.
-                return unsafe {
-                    process_block_avx512_vbmi2::<M, B>(
-                        matcher,
-                        stripper,
-                        consecutive_empty,
-                        chunk,
-                        is_eof,
-                        out_ptr,
-                    )
-                };
-            }
-            // SAFETY: AVX-512BW verified; caller guarantees out_ptr capacity.
-            return unsafe {
-                process_block_avx512::<M, B>(
-                    matcher,
-                    stripper,
-                    consecutive_empty,
-                    chunk,
-                    is_eof,
-                    out_ptr,
-                )
-            };
-        }
-        if std::arch::is_x86_feature_detected!("avx2") {
-            // SAFETY: AVX2 verified; caller guarantees out_ptr capacity.
-            return unsafe {
-                process_block_avx2::<M, B>(
-                    matcher,
-                    stripper,
-                    consecutive_empty,
-                    chunk,
-                    is_eof,
-                    out_ptr,
-                )
-            };
-        }
-    }
-    // SAFETY: caller guarantees out_ptr capacity.
-    unsafe {
-        process_block_simd::<BaselineBlock, M, B>(
-            matcher,
-            stripper,
-            consecutive_empty,
-            chunk,
-            is_eof,
-            out_ptr,
-        )
-    }
-}
-
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-#[target_feature(enable = "avx512bw,avx512vbmi2")]
-unsafe fn process_block_avx512_vbmi2<M: Mode, B: BlockEventMatcher>(
-    matcher: B,
-    stripper: &mut BlockStripper<'_>,
-    consecutive_empty: &mut bool,
-    chunk: &[u8],
-    is_eof: bool,
-    out_ptr: &mut *mut u8,
-) -> usize {
-    // SAFETY: caller guarantees out_ptr capacity.
-    unsafe {
-        process_block_simd::<Avx512Vbmi2, M, B>(
-            matcher,
-            stripper,
-            consecutive_empty,
-            chunk,
-            is_eof,
-            out_ptr,
-        )
-    }
-}
-
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-#[target_feature(enable = "avx512bw")]
-unsafe fn process_block_avx512<M: Mode, B: BlockEventMatcher>(
-    matcher: B,
-    stripper: &mut BlockStripper<'_>,
-    consecutive_empty: &mut bool,
-    chunk: &[u8],
-    is_eof: bool,
-    out_ptr: &mut *mut u8,
-) -> usize {
-    // SAFETY: caller guarantees out_ptr capacity.
-    unsafe {
-        process_block_simd::<u8x64, M, B>(
-            matcher,
-            stripper,
-            consecutive_empty,
-            chunk,
-            is_eof,
-            out_ptr,
-        )
-    }
-}
-
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-#[target_feature(enable = "avx2")]
-unsafe fn process_block_avx2<M: Mode, B: BlockEventMatcher>(
-    matcher: B,
-    stripper: &mut BlockStripper<'_>,
-    consecutive_empty: &mut bool,
-    chunk: &[u8],
-    is_eof: bool,
-    out_ptr: &mut *mut u8,
-) -> usize {
-    // SAFETY: caller guarantees out_ptr capacity.
-    unsafe {
-        process_block_simd::<Avx2Block, M, B>(
-            matcher,
-            stripper,
-            consecutive_empty,
-            chunk,
-            is_eof,
-            out_ptr,
-        )
-    }
-}
+define_simd_block_dispatch!(
+    dispatch: dispatch_block_process,
+    avx512_vbmi2: process_block_avx512_vbmi2,
+    avx512: process_block_avx512,
+    avx2: process_block_avx2,
+    kernel: process_block_simd,
+    matcher_bound: BlockEventMatcher,
+    params: (
+        matcher: D,
+        stripper: &mut BlockStripper<'_>,
+        consecutive_empty: &mut bool,
+        chunk: &[u8],
+        is_eof: bool,
+        out_ptr: &mut *mut u8,
+    )
+);
 
 // ---------------------------------------------------------------------------
 // Inside-block fast scanner (zero newline work in all modes)
@@ -1416,13 +1290,13 @@ unsafe fn enter_block_from_clean<V: SimdBlock, M: Mode>(
     stripper: &mut BlockStripper<'_>,
     prep_close: PreparedSearcher<V>,
     (chunk, event_pos, open_len, is_eof): (&[u8], usize, usize, bool),
-    state: &mut ScanState<'_>,
+    state: &mut ScanState,
 ) -> BlockOpenStep {
     // Coalesce pending clean lines and this line's pre-block prefix into a single copy.
     // SAFETY: caller guarantees `copy_start <= line_start <= event_pos <= chunk.len()` and capacity.
-    let inline_out_start = unsafe { (*state.out_ptr).add(state.line_start - state.copy_start) };
+    let inline_out_start = unsafe { state.out_ptr.add(state.line_start - state.copy_start) };
     unsafe {
-        flush_range(chunk, state.copy_start, event_pos, state.out_ptr);
+        flush_range(chunk, state.copy_start, event_pos, &mut state.out_ptr);
     }
 
     // SAFETY: caller guarantees `V`'s target features are active.
@@ -1444,7 +1318,7 @@ unsafe fn enter_block_from_clean<V: SimdBlock, M: Mode>(
                     next_pos,
                     inline_out_start,
                     stripper,
-                    (state.out_ptr, state.consecutive_empty),
+                    (&mut state.out_ptr, &mut state.consecutive_empty),
                 )
             } {
                 state.line_start = next_scan;
@@ -1461,31 +1335,35 @@ unsafe fn enter_block_from_clean<V: SimdBlock, M: Mode>(
             if !stripper.nested {
                 stripper.block_depth = 1;
             }
-            // SAFETY: `inline_out_start <= *state.out_ptr`.
+            let (mut out_p, mut ce) = (state.out_ptr, state.consecutive_empty);
+            // SAFETY: `inline_out_start <= out_p`.
             let c = unsafe {
                 finish_inline_boundary::<M>(
                     inline_out_start,
                     stripper,
-                    state.out_ptr,
-                    state.consecutive_empty,
+                    &mut out_p,
+                    &mut ce,
                     false,
                     consumed,
                 )
             };
+            (state.out_ptr, state.consecutive_empty) = (out_p, ce);
             BlockOpenStep::Return(c)
         }
         InsideResult::UnclosedEof => {
-            // SAFETY: `inline_out_start <= *state.out_ptr` and capacity guaranteed.
+            let (mut out_p, mut ce) = (state.out_ptr, state.consecutive_empty);
+            // SAFETY: `inline_out_start <= out_p` and capacity guaranteed.
             let c = unsafe {
                 finish_inline_boundary::<M>(
                     inline_out_start,
                     stripper,
-                    state.out_ptr,
-                    state.consecutive_empty,
+                    &mut out_p,
+                    &mut ce,
                     true,
                     chunk.len(),
                 )
             };
+            (state.out_ptr, state.consecutive_empty) = (out_p, ce);
             BlockOpenStep::Return(c)
         }
     }
@@ -1508,7 +1386,7 @@ enum InlineBlockOutcome {
 /// Handles a `BlockEvent::BlockOpen` encountered while already on an inline line (Case B).
 ///
 /// # Safety
-/// `pos + open_len <= chunk.len()`, `inline_out_start <= *out_ptr`, and capacity guaranteed.
+/// `pos + open_len <= chunk.len()`, `inline_out_start <= state.out_ptr`, and capacity guaranteed.
 #[inline(always)]
 #[allow(clippy::inline_always)]
 unsafe fn handle_inline_block_open<V: SimdBlock, M: Mode>(
@@ -1516,7 +1394,7 @@ unsafe fn handle_inline_block_open<V: SimdBlock, M: Mode>(
     prep_close: PreparedSearcher<V>,
     (chunk, pos, open_len, is_eof): (&[u8], usize, usize, bool),
     inline_out_start: *mut u8,
-    (out_ptr, consecutive_empty): (&mut *mut u8, &mut bool),
+    state: &mut ScanState,
 ) -> InlineBlockOutcome {
     stripper.block_depth = 1;
     // SAFETY: caller guarantees `V`'s target features are active.
@@ -1529,7 +1407,7 @@ unsafe fn handle_inline_block_open<V: SimdBlock, M: Mode>(
                     next_pos,
                     inline_out_start,
                     stripper,
-                    (out_ptr, consecutive_empty),
+                    (&mut state.out_ptr, &mut state.consecutive_empty),
                 )
             }
             .map_or(InlineBlockOutcome::ContinueAt(next_pos), |next_scan| {
@@ -1537,30 +1415,36 @@ unsafe fn handle_inline_block_open<V: SimdBlock, M: Mode>(
             })
         }
         InsideResult::StillOpen(consumed) => {
-            // SAFETY: `inline_out_start <= *out_ptr`.
-            InlineBlockOutcome::Done(InlineStep::Return(unsafe {
+            let (mut out_p, mut ce) = (state.out_ptr, state.consecutive_empty);
+            // SAFETY: `inline_out_start <= out_p`.
+            let c = unsafe {
                 finish_inline_boundary::<M>(
                     inline_out_start,
                     stripper,
-                    out_ptr,
-                    consecutive_empty,
+                    &mut out_p,
+                    &mut ce,
                     false,
                     consumed,
                 )
-            }))
+            };
+            (state.out_ptr, state.consecutive_empty) = (out_p, ce);
+            InlineBlockOutcome::Done(InlineStep::Return(c))
         }
         InsideResult::UnclosedEof => {
-            // SAFETY: `inline_out_start <= *out_ptr` and capacity guaranteed.
-            InlineBlockOutcome::Done(InlineStep::Return(unsafe {
+            let (mut out_p, mut ce) = (state.out_ptr, state.consecutive_empty);
+            // SAFETY: `inline_out_start <= out_p` and capacity guaranteed.
+            let c = unsafe {
                 finish_inline_boundary::<M>(
                     inline_out_start,
                     stripper,
-                    out_ptr,
-                    consecutive_empty,
+                    &mut out_p,
+                    &mut ce,
                     true,
                     chunk.len(),
                 )
-            }))
+            };
+            (state.out_ptr, state.consecutive_empty) = (out_p, ce);
+            InlineBlockOutcome::Done(InlineStep::Return(c))
         }
     }
 }
@@ -1612,7 +1496,7 @@ fn classify_simd_event<B: BlockEventMatcher>(
 /// Handles a non-newline `BlockEvent` inside Case B after flushing `chunk[scan..pos]`.
 ///
 /// # Safety
-/// `scan <= pos <= chunk.len()`, `inline_out_start <= *out_ptr`, and capacity guaranteed.
+/// `scan <= pos <= chunk.len()`, `inline_out_start <= state.out_ptr`, and capacity guaranteed.
 #[inline(always)]
 #[allow(clippy::inline_always)]
 unsafe fn handle_inline_event<V: SimdBlock, M: Mode>(
@@ -1621,46 +1505,58 @@ unsafe fn handle_inline_event<V: SimdBlock, M: Mode>(
     stripper: &mut BlockStripper<'_>,
     (chunk, scan, pos, is_eof): (&[u8], usize, usize, bool),
     inline_out_start: *mut u8,
-    (out_ptr, consecutive_empty): (&mut *mut u8, &mut bool),
+    state: &mut ScanState,
 ) -> InlineBlockOutcome {
     match event {
         BlockEvent::NoMatch => unreachable!("caller filters BlockEvent::NoMatch"),
         BlockEvent::Incomplete => {
             // SAFETY: caller guarantees bounds and output capacity.
             unsafe {
-                flush_range(chunk, scan, pos, out_ptr);
-                InlineBlockOutcome::Done(InlineStep::Return(finish_inline_boundary::<M>(
+                flush_range(chunk, scan, pos, &mut state.out_ptr);
+            }
+            let (mut out_p, mut ce) = (state.out_ptr, state.consecutive_empty);
+            // SAFETY: caller guarantees bounds and output capacity.
+            let c = unsafe {
+                finish_inline_boundary::<M>(
                     inline_out_start,
                     stripper,
-                    out_ptr,
-                    consecutive_empty,
+                    &mut out_p,
+                    &mut ce,
                     false,
                     pos,
-                )))
-            }
+                )
+            };
+            (state.out_ptr, state.consecutive_empty) = (out_p, ce);
+            InlineBlockOutcome::Done(InlineStep::Return(c))
         }
         BlockEvent::LineComment(delim_len) => {
             // SAFETY: caller guarantees bounds and output capacity.
             unsafe {
-                flush_range(chunk, scan, pos, out_ptr);
-                InlineBlockOutcome::Done(finish_inline_line_comment::<V, M>(
+                flush_range(chunk, scan, pos, &mut state.out_ptr);
+            }
+            let (mut out_p, mut ce) = (state.out_ptr, state.consecutive_empty);
+            // SAFETY: caller guarantees bounds and output capacity.
+            let step = unsafe {
+                finish_inline_line_comment::<V, M>(
                     stripper,
                     (chunk, pos, delim_len, is_eof),
                     inline_out_start,
-                    (out_ptr, consecutive_empty),
-                ))
-            }
+                    (&mut out_p, &mut ce),
+                )
+            };
+            (state.out_ptr, state.consecutive_empty) = (out_p, ce);
+            InlineBlockOutcome::Done(step)
         }
         BlockEvent::BlockOpen(open_len) => {
             // SAFETY: caller guarantees bounds and output capacity.
             unsafe {
-                flush_range(chunk, scan, pos, out_ptr);
+                flush_range(chunk, scan, pos, &mut state.out_ptr);
                 handle_inline_block_open::<V, M>(
                     stripper,
                     prep_close,
                     (chunk, pos, open_len, is_eof),
                     inline_out_start,
-                    (out_ptr, consecutive_empty),
+                    state,
                 )
             }
         }
@@ -1670,7 +1566,7 @@ unsafe fn handle_inline_event<V: SimdBlock, M: Mode>(
 /// Processes a logical line that already had at least one block comment erased (Case B).
 ///
 /// # Safety
-/// `scan <= chunk.len()`, `inline_out_start <= *out_ptr`, and `*out_ptr` has
+/// `scan <= chunk.len()`, `inline_out_start <= state.out_ptr`, and `state.out_ptr` has
 /// sufficient reserved capacity.
 #[inline(always)]
 #[allow(clippy::inline_always)]
@@ -1680,9 +1576,8 @@ unsafe fn process_inline_line<V: SimdBlock, M: Mode, B: BlockEventMatcher>(
     stripper: &mut BlockStripper<'_>,
     (chunk, mut scan, is_eof): (&[u8], usize, bool),
     inline_out_start: *mut u8,
-    out: (&mut *mut u8, &mut bool),
+    state: &mut ScanState,
 ) -> InlineStep {
-    let (out_ptr, consecutive_empty) = out;
     let (len, ptr) = (chunk.len(), chunk.as_ptr());
     let simd_end = if is_eof {
         len
@@ -1698,7 +1593,7 @@ unsafe fn process_inline_line<V: SimdBlock, M: Mode, B: BlockEventMatcher>(
             scan,
             inline_out_start,
             stripper,
-            (out_ptr, consecutive_empty),
+            (&mut state.out_ptr, &mut state.consecutive_empty),
         )
     } {
         return InlineStep::LineEnded(next_scan);
@@ -1726,7 +1621,7 @@ unsafe fn process_inline_line<V: SimdBlock, M: Mode, B: BlockEventMatcher>(
                         pos,
                         inline_out_start,
                         stripper,
-                        (out_ptr, consecutive_empty),
+                        (&mut state.out_ptr, &mut state.consecutive_empty),
                     )
                 };
             }
@@ -1744,7 +1639,7 @@ unsafe fn process_inline_line<V: SimdBlock, M: Mode, B: BlockEventMatcher>(
                     stripper,
                     (chunk, scan, pos, is_eof),
                     inline_out_start,
-                    (out_ptr, consecutive_empty),
+                    state,
                 )
             } {
                 InlineBlockOutcome::ContinueAt(next_pos) => {
@@ -1757,22 +1652,25 @@ unsafe fn process_inline_line<V: SimdBlock, M: Mode, B: BlockEventMatcher>(
 
         // SAFETY: `scan + V::LANES <= len` and capacity guaranteed.
         unsafe {
-            flush_range(chunk, scan, scan + V::LANES, out_ptr);
+            flush_range(chunk, scan, scan + V::LANES, &mut state.out_ptr);
         }
         scan += V::LANES;
     }
 
-    // SAFETY: `scan <= len`, `inline_out_start <= *out_ptr`, capacity guaranteed.
-    unsafe {
+    let (mut out_p, mut ce) = (state.out_ptr, state.consecutive_empty);
+    // SAFETY: `scan <= len`, `inline_out_start <= out_p`, capacity guaranteed.
+    let step = unsafe {
         process_inline_tail::<V, M, B>(
             matcher,
             prep_close,
             stripper,
             (chunk, scan, is_eof),
             inline_out_start,
-            (out_ptr, consecutive_empty),
+            (&mut out_p, &mut ce),
         )
-    }
+    };
+    (state.out_ptr, state.consecutive_empty) = (out_p, ce);
+    step
 }
 
 /// Scalar tail for Case B (`< V::LANES` bytes or chunk-end incomplete-prefix zone).
@@ -1789,47 +1687,40 @@ unsafe fn process_inline_tail<V: SimdBlock, M: Mode, B: BlockEventMatcher>(
     inline_out_start: *mut u8,
     (out_ptr, consecutive_empty): (&mut *mut u8, &mut bool),
 ) -> InlineStep {
+    let mut state = ScanState::new(scan, *consecutive_empty, *out_ptr);
     let len = chunk.len();
+    let mut early = None;
     while scan < len {
         // SAFETY: `scan < len` and caller guarantees `V`'s target features.
         let Some((pos, is_nl)) = (unsafe { matcher.find_next_nl_or_event::<V>(chunk, scan) })
         else {
             // SAFETY: `scan <= len` and capacity guaranteed.
             unsafe {
-                flush_range(chunk, scan, len, out_ptr);
+                flush_range(chunk, scan, len, &mut state.out_ptr);
             }
-            // SAFETY: `inline_out_start <= *out_ptr` and capacity guaranteed.
-            return InlineStep::Return(unsafe {
-                finish_inline_boundary::<M>(
-                    inline_out_start,
-                    stripper,
-                    out_ptr,
-                    consecutive_empty,
-                    is_eof,
-                    len,
-                )
-            });
+            break;
         };
 
         if is_nl {
             // SAFETY: `scan <= pos < len` and capacity guaranteed.
-            return unsafe {
+            early = Some(unsafe {
                 finish_inline_nl::<M>(
                     chunk,
                     scan,
                     pos,
                     inline_out_start,
                     stripper,
-                    (out_ptr, consecutive_empty),
+                    (&mut state.out_ptr, &mut state.consecutive_empty),
                 )
-            };
+            });
+            break;
         }
 
         let event = matcher.classify(chunk, pos, is_eof);
         if event == BlockEvent::NoMatch {
             // SAFETY: `scan <= pos + 1 <= len` and capacity guaranteed.
             unsafe {
-                flush_range(chunk, scan, pos + 1, out_ptr);
+                flush_range(chunk, scan, pos + 1, &mut state.out_ptr);
             }
             scan = pos + 1;
             continue;
@@ -1842,26 +1733,35 @@ unsafe fn process_inline_tail<V: SimdBlock, M: Mode, B: BlockEventMatcher>(
                 stripper,
                 (chunk, scan, pos, is_eof),
                 inline_out_start,
-                (out_ptr, consecutive_empty),
+                &mut state,
             )
         } {
             InlineBlockOutcome::ContinueAt(next_pos) => scan = next_pos,
-            InlineBlockOutcome::Done(step) => return step,
+            InlineBlockOutcome::Done(step) => {
+                early = Some(step);
+                break;
+            }
         }
     }
 
-    // Reached `scan == len` while `line_had_block == true`.
-    // SAFETY: `inline_out_start <= *out_ptr` and capacity guaranteed.
-    InlineStep::Return(unsafe {
-        finish_inline_boundary::<M>(
-            inline_out_start,
-            stripper,
-            out_ptr,
-            consecutive_empty,
-            is_eof,
-            len,
-        )
-    })
+    let step = early.unwrap_or_else(|| {
+        let (mut out_p, mut ce) = (state.out_ptr, state.consecutive_empty);
+        // SAFETY: `inline_out_start <= out_p` and capacity guaranteed.
+        let c = unsafe {
+            finish_inline_boundary::<M>(
+                inline_out_start,
+                stripper,
+                &mut out_p,
+                &mut ce,
+                is_eof,
+                len,
+            )
+        };
+        (state.out_ptr, state.consecutive_empty) = (out_p, ce);
+        InlineStep::Return(c)
+    });
+    state.write_back(consecutive_empty, out_ptr);
+    step
 }
 
 /// Finishes a line comment encountered while already on an inline block-comment line (Case B).
@@ -1924,7 +1824,7 @@ unsafe fn process_block_general<V: SimdBlock, M: Mode, B: BlockEventMatcher>(
     (prepared, prep_close, v_nl, v_space): (B::Prepared<V>, PreparedSearcher<V>, V, V),
     (mut v, mut nl_mask, line_mask, mut open_mask): (V, u64, u64, u64),
     (stripper, chunk, mut block_start, is_eof): (&mut BlockStripper<'_>, &[u8], usize, bool),
-    state: &mut ScanState<'_>,
+    state: &mut ScanState,
 ) -> BlockGeneralStep {
     let mut non_ws_mask = if M::IS_KEEP { 0 } else { v.gt_mask(v_space) };
     let mut combined = nl_mask | line_mask | open_mask;
@@ -1954,31 +1854,36 @@ unsafe fn process_block_general<V: SimdBlock, M: Mode, B: BlockEventMatcher>(
             BlockEvent::Incomplete => {
                 // SAFETY: `state.copy_start <= state.line_start <= len`.
                 unsafe {
-                    flush_range(chunk, state.copy_start, state.line_start, state.out_ptr);
+                    flush_range(
+                        chunk,
+                        state.copy_start,
+                        state.line_start,
+                        &mut state.out_ptr,
+                    );
                 }
                 return BlockGeneralStep::Return(state.line_start);
             }
             BlockEvent::LineComment(delim_len) => {
-                // SAFETY: `block_start + V::LANES <= len` and output capacity guaranteed.
+                // SAFETY: `block_start + V::LANES <= chunk.len()` and output capacity guaranteed.
                 match unsafe {
-                    advance_line_comment_in_general::<V, M, B>(
-                        matcher,
-                        prepared,
+                    advance_line_comment_in_block::<V, M>(
                         (v_nl, v_space),
                         (chunk, is_eof, bit, delim_len),
-                        (
-                            &mut block_start,
-                            &mut v,
-                            &mut nl_mask,
-                            &mut open_mask,
-                            &mut non_ws_mask,
-                        ),
+                        (&mut block_start, &mut v, &mut nl_mask, &mut non_ws_mask),
                         combined,
                         state,
+                        |new_v, new_bs| {
+                            let (lm, om) = matcher.match_block(prepared, new_v, chunk, new_bs);
+                            open_mask = om;
+                            lm | om
+                        },
                     )
                 } {
-                    Ok(next_combined) => combined = next_combined,
-                    Err(step) => return step,
+                    LineCommentStep::InBlock(next_combined) => combined = next_combined,
+                    LineCommentStep::ContinueAt(next) => {
+                        return BlockGeneralStep::ContinueClean(next);
+                    }
+                    LineCommentStep::Return(consumed) => return BlockGeneralStep::Return(consumed),
                 }
             }
             BlockEvent::BlockOpen(open_len) => {
@@ -2014,106 +1919,10 @@ unsafe fn process_block_general<V: SimdBlock, M: Mode, B: BlockEventMatcher>(
     BlockGeneralStep::ContinueClean(block_end)
 }
 
-/// Continues past a `BlockEvent::LineComment` inside `process_block_general`, staying inside
-/// the current block or jumping to the block containing the terminating `\n`.
-///
-/// # Safety
-/// `*block_start + V::LANES <= chunk.len()` and `*state.out_ptr` has sufficient capacity.
-#[inline(always)]
-#[allow(clippy::inline_always)]
-unsafe fn advance_line_comment_in_general<V: SimdBlock, M: Mode, B: BlockEventMatcher>(
-    matcher: B,
-    prepared: B::Prepared<V>,
-    (v_nl, v_space): (V, V),
-    (chunk, is_eof, bit, delim_len): (&[u8], bool, usize, usize),
-    (block_start, v, nl_mask, open_mask, non_ws_mask): (
-        &mut usize,
-        &mut V,
-        &mut u64,
-        &mut u64,
-        &mut u64,
-    ),
-    combined: u64,
-    state: &mut ScanState<'_>,
-) -> Result<u64, BlockGeneralStep> {
-    let event_pos = *block_start + bit;
-    let comment_start = event_pos + delim_len;
-    let comment_in_block = bit + delim_len;
-    let rem_nl = if comment_in_block < V::LANES {
-        *nl_mask & (!0u64 << comment_in_block)
-    } else {
-        0
-    };
-
-    if rem_nl != 0 {
-        let nl_bit = rem_nl.trailing_zeros() as usize;
-        // SAFETY: `state.copy_start <= state.line_start <= event_pos < chunk.len()`.
-        return Ok(unsafe {
-            finish_comment_in_block::<V, M>(chunk, *block_start, event_pos, nl_bit, combined, state)
-        });
-    }
-
-    let len = chunk.len();
-    // SAFETY: `*block_start + V::LANES <= len`.
-    let (scan_block, found) = unsafe {
-        scan_comment_next_blocks::<V>(
-            chunk.as_ptr(),
-            len,
-            v_nl,
-            *block_start + V::LANES,
-            comment_start,
-        )
-    };
-    let Some((found_v, found_nl_mask, nl_bit)) = found else {
-        // SAFETY: `comment_start.max(scan_block) <= len`.
-        let Some(next_line) = (unsafe {
-            finish_comment_in_tail::<V, M>(
-                chunk,
-                comment_start.max(scan_block),
-                event_pos,
-                is_eof,
-                state,
-            )
-        }) else {
-            return Err(BlockGeneralStep::Return(if is_eof {
-                len
-            } else {
-                state.line_start
-            }));
-        };
-        return Err(BlockGeneralStep::ContinueClean(next_line));
-    };
-
-    *block_start = scan_block;
-    *v = found_v;
-    *nl_mask = found_nl_mask;
-    let next_combined = if nl_bit + 1 < V::LANES {
-        // SAFETY: `*block_start + V::LANES <= len`.
-        let (lm, om) = unsafe { matcher.match_block(prepared, *v, chunk, *block_start) };
-        *open_mask = om;
-        *non_ws_mask = if M::IS_KEEP { 0 } else { v.gt_mask(v_space) };
-        *nl_mask | lm | om
-    } else {
-        *open_mask = 0;
-        0
-    };
-    // SAFETY: `state.copy_start <= state.line_start <= event_pos < len`.
-    Ok(unsafe {
-        finish_comment_in_block::<V, M>(
-            chunk,
-            *block_start,
-            event_pos,
-            nl_bit,
-            next_combined,
-            state,
-        )
-    })
-}
-
 /// Processes the `< V::LANES` tail bytes in Case A.
 ///
-/// Takes `(copy_start, line_start, line_non_ws)` by value so `process_block_simd`'s hot
-/// `ScanState` stays purely in CPU registers rather than spilling to the stack.
+/// Takes scalar cursor fields by value so `process_block_simd`'s hot `ScanState` stays
+/// purely in CPU registers rather than spilling to the stack.
 ///
 /// # Safety
 /// `copy_start <= line_start <= scan <= chunk.len()` and `*out_ptr` has sufficient capacity.
@@ -2131,10 +1940,11 @@ unsafe fn process_block_tail<V: SimdBlock, M: Mode, B: BlockEventMatcher>(
         copy_start,
         line_start,
         line_non_ws,
-        consecutive_empty,
-        out_ptr,
+        consecutive_empty: *consecutive_empty,
+        out_ptr: *out_ptr,
     };
     let len = chunk.len();
+    let mut early = None;
     while scan < len {
         // SAFETY: `scan < len` and caller guarantees `V`'s target features.
         let Some((pos, is_nl)) = (unsafe { matcher.find_next_nl_or_event::<V>(chunk, scan) })
@@ -2155,16 +1965,27 @@ unsafe fn process_block_tail<V: SimdBlock, M: Mode, B: BlockEventMatcher>(
             BlockEvent::Incomplete => {
                 // SAFETY: `state.copy_start <= state.line_start <= len`.
                 unsafe {
-                    flush_range(chunk, state.copy_start, state.line_start, state.out_ptr);
+                    flush_range(
+                        chunk,
+                        state.copy_start,
+                        state.line_start,
+                        &mut state.out_ptr,
+                    );
                 }
-                return BlockGeneralStep::Return(state.line_start);
+                early = Some(BlockGeneralStep::Return(state.line_start));
+                break;
             }
             BlockEvent::LineComment(delim_len) => {
                 // SAFETY: `pos + delim_len <= len` and output capacity guaranteed.
                 let Some(next_line) = (unsafe {
                     finish_comment_in_tail::<V, M>(chunk, pos + delim_len, pos, is_eof, &mut state)
                 }) else {
-                    return BlockGeneralStep::Return(if is_eof { len } else { state.line_start });
+                    early = Some(BlockGeneralStep::Return(if is_eof {
+                        len
+                    } else {
+                        state.line_start
+                    }));
+                    break;
                 };
                 scan = next_line;
             }
@@ -2180,26 +2001,40 @@ unsafe fn process_block_tail<V: SimdBlock, M: Mode, B: BlockEventMatcher>(
                 } {
                     BlockOpenStep::LineEnded(next_scan) => scan = next_scan,
                     BlockOpenStep::ContinueInline(next_pos, inline_start) => {
-                        return BlockGeneralStep::ContinueInline(next_pos, inline_start);
+                        early = Some(BlockGeneralStep::ContinueInline(next_pos, inline_start));
+                        break;
                     }
-                    BlockOpenStep::Return(consumed) => return BlockGeneralStep::Return(consumed),
+                    BlockOpenStep::Return(consumed) => {
+                        early = Some(BlockGeneralStep::Return(consumed));
+                        break;
+                    }
                 }
             }
         }
     }
 
-    if unlikely(is_eof && state.line_start < len) {
-        // SAFETY: `state.line_start < len` and output capacity guaranteed.
-        unsafe {
-            handle_tail_eof::<M>(chunk, &mut state);
+    let step = early.unwrap_or_else(|| {
+        if unlikely(is_eof && state.line_start < len) {
+            // SAFETY: `state.line_start < len` and output capacity guaranteed.
+            unsafe {
+                handle_tail_eof::<M>(chunk, &mut state);
+            }
+            BlockGeneralStep::Return(len)
+        } else {
+            // SAFETY: `state.copy_start <= state.line_start <= len`.
+            unsafe {
+                flush_range(
+                    chunk,
+                    state.copy_start,
+                    state.line_start,
+                    &mut state.out_ptr,
+                );
+            }
+            BlockGeneralStep::Return(state.line_start)
         }
-        return BlockGeneralStep::Return(len);
-    }
-    // SAFETY: `state.copy_start <= state.line_start <= len`.
-    unsafe {
-        flush_range(chunk, state.copy_start, state.line_start, state.out_ptr);
-    }
-    BlockGeneralStep::Return(state.line_start)
+    });
+    state.write_back(consecutive_empty, out_ptr);
+    step
 }
 
 /// Resumes block-comment or pending-inline-line state carried over from a previous chunk.
@@ -2263,7 +2098,7 @@ unsafe fn scan_clean_blocks<V: SimdBlock, M: Mode, B: BlockEventMatcher>(
     (v_nl, v_cr, v_space): (V, V, V),
     stripper: &mut BlockStripper<'_>,
     (chunk, mut scan, is_eof): (&[u8], usize, bool),
-    state: &mut ScanState<'_>,
+    state: &mut ScanState,
 ) -> BlockGeneralStep {
     let (len, ptr) = (chunk.len(), chunk.as_ptr());
     while scan + V::LANES <= len {
@@ -2313,40 +2148,59 @@ unsafe fn process_block_simd<V: SimdBlock, M: Mode, B: BlockEventMatcher>(
     out_ptr: &mut *mut u8,
 ) -> usize {
     let prep_close = PreparedSearcher::<V>::new(stripper.close);
-    let (mut scan, mut inline_out_start) =
-        if unlikely(stripper.block_depth > 0 || stripper.line_had_block) {
-            // SAFETY: caller guarantees `*out_ptr` capacity and `V`'s target features.
-            match unsafe {
-                resume_chunk_entry::<V, M>(
-                    stripper,
-                    prep_close,
-                    consecutive_empty,
-                    chunk,
-                    is_eof,
-                    out_ptr,
-                )
-            } {
-                Ok(res) => res,
-                Err(consumed) => return consumed,
-            }
-        } else {
-            (0, *out_ptr)
-        };
+    let (scan, inline_out_start) = if unlikely(stripper.block_depth > 0 || stripper.line_had_block)
+    {
+        // SAFETY: caller guarantees `*out_ptr` capacity and `V`'s target features.
+        match unsafe {
+            resume_chunk_entry::<V, M>(
+                stripper,
+                prep_close,
+                consecutive_empty,
+                chunk,
+                is_eof,
+                out_ptr,
+            )
+        } {
+            Ok(res) => res,
+            Err(consumed) => return consumed,
+        }
+    } else {
+        (0, *out_ptr)
+    };
 
+    let mut state = ScanState::new(scan, *consecutive_empty, *out_ptr);
+    // SAFETY: caller guarantees `*out_ptr` capacity and `V`'s target features.
+    let consumed = unsafe {
+        process_block_loop::<V, M, B>(
+            matcher,
+            prep_close,
+            stripper,
+            (chunk, scan, inline_out_start, is_eof),
+            &mut state,
+        )
+    };
+    state.write_back(consecutive_empty, out_ptr);
+    consumed
+}
+
+/// # Safety
+/// `state.out_ptr` must have reserved capacity for at least `chunk.len() + 64` bytes.
+#[inline(always)]
+#[allow(clippy::inline_always)]
+unsafe fn process_block_loop<V: SimdBlock, M: Mode, B: BlockEventMatcher>(
+    matcher: B,
+    prep_close: PreparedSearcher<V>,
+    stripper: &mut BlockStripper<'_>,
+    (chunk, mut scan, mut inline_out_start, is_eof): (&[u8], usize, *mut u8, bool),
+    state: &mut ScanState,
+) -> usize {
     let len = chunk.len();
     let (v_nl, v_cr, v_space) = (V::splat(b'\n'), V::splat(b'\r'), V::splat(b' '));
     let prepared = matcher.prepare::<V>();
-    let mut state = ScanState {
-        copy_start: scan,
-        line_start: scan,
-        line_non_ws: false,
-        consecutive_empty,
-        out_ptr,
-    };
 
     'outer: while scan < len {
         if stripper.line_had_block {
-            // SAFETY: `scan <= len`, `inline_out_start <= *state.out_ptr`, capacity guaranteed.
+            // SAFETY: `scan <= len`, `inline_out_start <= state.out_ptr`, capacity guaranteed.
             match unsafe {
                 process_inline_line::<V, M, B>(
                     matcher,
@@ -2354,7 +2208,7 @@ unsafe fn process_block_simd<V: SimdBlock, M: Mode, B: BlockEventMatcher>(
                     stripper,
                     (chunk, scan, is_eof),
                     inline_out_start,
-                    (state.out_ptr, state.consecutive_empty),
+                    state,
                 )
             } {
                 InlineStep::LineEnded(next) => {
@@ -2374,7 +2228,7 @@ unsafe fn process_block_simd<V: SimdBlock, M: Mode, B: BlockEventMatcher>(
                 (v_nl, v_cr, v_space),
                 stripper,
                 (chunk, scan, is_eof),
-                &mut state,
+                state,
             )
         } {
             BlockGeneralStep::ContinueClean(next) => scan = next,
@@ -2385,17 +2239,20 @@ unsafe fn process_block_simd<V: SimdBlock, M: Mode, B: BlockEventMatcher>(
             BlockGeneralStep::Return(consumed) => return consumed,
         }
 
+        let (mut out_p, mut ce) = (state.out_ptr, state.consecutive_empty);
         // SAFETY: `state.copy_start <= state.line_start <= scan <= len`, capacity guaranteed.
-        match unsafe {
+        let step = unsafe {
             process_block_tail::<V, M, B>(
                 matcher,
                 prep_close,
                 stripper,
                 (chunk, scan, is_eof),
                 (state.copy_start, state.line_start, state.line_non_ws),
-                (state.out_ptr, state.consecutive_empty),
+                (&mut out_p, &mut ce),
             )
-        } {
+        };
+        (state.out_ptr, state.consecutive_empty) = (out_p, ce);
+        match step {
             BlockGeneralStep::ContinueClean(next) => scan = next,
             BlockGeneralStep::ContinueInline(next_pos, inline_start) => {
                 (scan, inline_out_start) = (next_pos, inline_start);
@@ -2405,22 +2262,30 @@ unsafe fn process_block_simd<V: SimdBlock, M: Mode, B: BlockEventMatcher>(
     }
 
     if stripper.line_had_block {
-        // SAFETY: `inline_out_start <= *state.out_ptr` and capacity guaranteed.
-        return unsafe {
+        let (mut out_p, mut ce) = (state.out_ptr, state.consecutive_empty);
+        // SAFETY: `inline_out_start <= out_p` and capacity guaranteed.
+        let consumed = unsafe {
             finish_inline_boundary::<M>(
                 inline_out_start,
                 stripper,
-                state.out_ptr,
-                state.consecutive_empty,
+                &mut out_p,
+                &mut ce,
                 is_eof,
                 len,
             )
         };
+        (state.out_ptr, state.consecutive_empty) = (out_p, ce);
+        return consumed;
     }
 
     // SAFETY: `state.copy_start <= state.line_start <= len`.
     unsafe {
-        flush_range(chunk, state.copy_start, state.line_start, state.out_ptr);
+        flush_range(
+            chunk,
+            state.copy_start,
+            state.line_start,
+            &mut state.out_ptr,
+        );
     }
     state.line_start
 }
@@ -2621,7 +2486,7 @@ mod tests {
         chunk_size: usize,
     ) -> Vec<u8> {
         let mut stripper = CommentStripper::with_block(line_delim, block, mode);
-        crate::engine::run_chunked_chunks(input, chunk_size, |chunk, is_eof, out| {
+        crate::scan::run_chunked_chunks(input, chunk_size, |chunk, is_eof, out| {
             stripper.process_chunk(chunk, is_eof, out)
         })
     }

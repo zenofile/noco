@@ -7,4 +7,5 @@
 pub mod args;
 pub mod block;
 pub mod engine;
+pub(crate) mod scan;
 pub mod simd;
